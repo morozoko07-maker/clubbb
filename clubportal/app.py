@@ -845,7 +845,7 @@ def neon_deco(n_clubs: int, n_open: int) -> str:
   <div class="nh-dots d1"></div><div class="nh-dots d2"></div>
   <canvas class="nh-gl"></canvas><div class="nh-blob"></div><div class="nh-still"></div>
   <svg class="nh-ring" viewBox="0 0 400 400"><defs><path id="nh-circle" d="M200 200m-160 0a160 160 0 1 1 320 0a160 160 0 1 1 -320 0"/></defs>
-    <text><textPath href="#nh-circle" textLength="990" lengthAdjust="spacing">{esc(ring * 2)}</textPath></text></svg>
+    <text><textPath href="#nh-circle">{esc(ring * 2)}</textPath></text></svg>
   {sparks}
   <span class="nh-meta l mono">Nº{datetime.now():%m} · {datetime.now():%Y}</span>
   <span class="nh-meta r mono">{n_clubs} clubs · {n_open} recruiting</span>
@@ -907,7 +907,7 @@ def interlude(event) -> str:
   <div class="il-poster">
     <div class="il-tilt" aria-hidden="true">{glitch("Find your", "g1")}<div class="il-people"><div class="il-echo">{echo}</div>{glitch("People", "g2")}</div></div>
     <svg class="il-wave" aria-hidden="true" viewBox="0 0 300 1300"><path id="il-path" d="M70 10C290 230 250 420 120 640S20 1030 190 1290" fill="none"/>
-      <text><textPath href="#il-path" startOffset="1%" textLength="1310" lengthAdjust="spacingAndGlyphs">Make&#160; some&#160; noise</textPath></text></svg>
+      <text><textPath href="#il-path" startOffset="1%">Make&#160; some&#160; noise</textPath></text></svg>
     {event_poster(event) if event else '<span class="il-side">every club on campus, one portal</span>'}
   </div>
 </section>"""

@@ -534,7 +534,7 @@ body.entered main { transition: opacity 1s, transform 1.3s cubic-bezier(.2,.8,.2
   box-shadow: inset -30px -40px 80px rgba(0,0,0,.55), inset 30px 30px 60px rgba(255,255,255,.35); }
 .neon-hero.has-gl .nh-blob { display: none; }
 .nh-ring { position: absolute; left: 50%; top: 50%; width: min(78vmin, 720px); transform: translate(-50%, -50%); animation: nhSpin 40s linear infinite; }
-.nh-ring text { font: 500 11px var(--mono); letter-spacing: .32em; text-transform: uppercase; fill: color-mix(in srgb, var(--ink) 70%, transparent); }
+.nh-ring text { font: 500 11px var(--mono); letter-spacing: 2.53px /* closes the circle exactly */; text-transform: uppercase; fill: color-mix(in srgb, var(--ink) 70%, transparent); }
 @keyframes nhSpin { to { transform: translate(-50%, -50%) rotate(360deg); } }
 .nh-spark { position: absolute; width: 26px; color: #fff; filter: drop-shadow(0 0 6px #fff) drop-shadow(0 0 14px var(--n3)); animation: nhTwinkle 3.2s ease-in-out infinite; }
 .nh-spark svg { display: block; width: 100%; fill: currentColor; }
@@ -649,7 +649,7 @@ body.entered main { transition: opacity 1s, transform 1.3s cubic-bezier(.2,.8,.2
   opacity: calc(1 - var(--e) * .22); transform: translate(calc(var(--e) * -.4 * var(--u)), calc(var(--e) * 1.3 * var(--u))); }
 .il-people { isolation: isolate; }
 .il-wave { position: absolute; z-index: 3; left: calc(2.5vw + 31 * var(--u)); top: calc(1 * var(--u)); height: calc(62 * var(--u)); width: auto; overflow: visible; }
-.il-wave text { font: 800 104px var(--headline); fill: var(--n1); }
+.il-wave text { /* must fit the curve by itself: Firefox ignores textLength here */ font: 800 87px var(--headline); fill: var(--n1); }
 /* the next event, with a glitch grid over its art */
 .ev-poster { position: absolute; z-index: 2; right: 8vw; top: calc(.5 * var(--u)); width: calc(43 * var(--u)); display: block; background: var(--n1); color: #0b0b0c; text-decoration: none; text-transform: none; transform: rotate(2.5deg); transition: transform .5s cubic-bezier(.2,.8,.2,1); }
 .ev-poster:hover, .ev-poster:focus-visible { transform: none; }
