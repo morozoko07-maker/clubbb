@@ -2588,6 +2588,15 @@ class App(BaseHTTPRequestHandler):
         host = urllib.parse.urlsplit(origin).netloc.lower()
         return host in (self.headers.get("Host", "").lower(), urllib.parse.urlsplit(SITE_URL).netloc.lower())
 
+    def skip_body(self, length: int):
+        """Let a refused form finish sending (and throw it away), so the browser shows our answer, not an error."""
+        left = min(length, 2 * MAX_UPLOAD)
+        while left > 0:
+            got = self.rfile.read(min(left, 65536))
+            if not got:
+                break
+            left -= len(got)
+
     def failed(self):
         """Something went wrong while answering: log it, and say so without giving details away."""
         traceback.print_exc()
@@ -2708,6 +2717,7 @@ class App(BaseHTTPRequestHandler):
             if not length.isdigit() or self.headers.get("Transfer-Encoding"):
                 return self.send(400, "bad request", "text/plain")
             if not self.from_here():
+                self.skip_body(int(length))
                 return self.send(403, layout("Not sent", page_hero("Not sent") + '<p class="after mono">That form came from another website. Open the page here and try again.</p>'))
             con = connect()
             try:
@@ -2716,8 +2726,10 @@ class App(BaseHTTPRequestHandler):
                 known = club_by_token(con, m.group(1)) if m else session_club(con) if path.startswith("/club/") else None
                 most = MAX_UPLOAD if known else MAX_POSTER if path == "/register" else MAX_FORM
                 if int(length) > most:
+                    self.skip_body(int(length))
                     return self.send(413, layout("Too large", page_hero("Too large") + '<p class="after mono">That upload is too big. Try fewer or smaller photos.</p>'))
                 if too_many("post", 600):
+                    self.skip_body(int(length))
                     return self.send(429, layout("Slow down", page_hero("Slow down") + '<p class="after mono">Too many forms from here. Wait a few minutes.</p>'))
                 count_try("post")
                 form, files = read_form(self)

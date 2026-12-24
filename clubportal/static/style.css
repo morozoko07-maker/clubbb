@@ -1168,3 +1168,9 @@ main > form { margin-bottom: 60px; }
 .own-poster { display: block; width: auto; height: auto; max-width: 100%; max-height: 74vh; margin: 0 auto; transform: rotate(-2.2deg); }
 .poster-fig.is-own { margin: 0 auto; transform: rotate(-2.2deg); } .poster-fig.is-own:hover { transform: rotate(-.6deg) scale(1.01); } .poster-fig.is-own img { max-height: 74vh; }
 .story:nth-of-type(even) .own-poster { transform: rotate(2.2deg); } .rp-tilt .own-poster { transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) rotate(2.5deg); }
+
+/* how strong the glitch is on every heading. 0 is none; above about .2 the letters get hard to read */
+:is(.gt, .moments-head, .jb-word, .ct-turn) .gl.g2 { --cut: .14 !important; }
+:is(.gt, .moments-head, .jb-word) .gl.g2 i { text-shadow: -.016em 0 0 var(--n2), .019em 0 0 var(--n1) !important; }
+.gt-echo { opacity: .55; } .gt-echo.e2 { display: none; }
+.join-big > summary:hover .gl.g2, .jb-out:hover .gl.g2 { --cut: .25 !important; }
