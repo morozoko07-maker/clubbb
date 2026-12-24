@@ -333,7 +333,7 @@ export function mount(sec, opts = {}) {
   const postU = {
     tCol: { value: rtCol.texture }, tMask: { value: rtMask.texture }, uDir: { value: new THREE.Vector2(-0.87, 0.49) },
     uPx: { value: new THREE.Vector2(1, 1) }, uTime: { value: 0 },
-    uGlass: { value: 1 }, uFlare: { value: 1 }, uHaze: { value: 1 },
+    uGlass: { value: 0.5 }, uFlare: { value: 0.6 }, uHaze: { value: 0.5 },   // glitch strength of the moving cards
   };
   const post = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ vertexShader: POST_VS, fragmentShader: POST_FS, uniforms: postU, defines: defs(level), depthTest: false, depthWrite: false }));
   const postScene = new THREE.Scene(); postScene.add(post);

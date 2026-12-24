@@ -668,8 +668,8 @@ body.entered main { transition: opacity 1s, transform 1.3s cubic-bezier(.2,.8,.2
 @keyframes evCell { 0%, 100% { opacity: 1; } 78% { opacity: 0; } 86% { opacity: 1; } 90% { opacity: 0; } 93% { opacity: 1; } }
 .il-side { position: absolute; z-index: 3; right: 4vw; bottom: 0; max-width: 10em; font: 400 clamp(20px, 2.2vw, 34px)/1.15 var(--script); text-transform: none; text-align: right; color: var(--ink); }
 @keyframes ilGlitch {
-  0%, 100% { transform: translateX(calc(var(--x) * var(--cut, 1))); } 91% { transform: translateX(calc(var(--x) * var(--cut, 1) * -1.6)); }
-  93% { transform: translateX(calc(var(--x) * var(--cut, 1) * 2)); } 95% { transform: translateX(0); } 97% { transform: translateX(calc(var(--x) * var(--cut, 1))); } }
+  0%, 100% { transform: translateX(calc(var(--x) * var(--cut, 1))); } 91% { transform: translateX(calc(var(--x) * var(--cut, 1) * -.8)); }
+  93% { transform: translateX(calc(var(--x) * var(--cut, 1) * 1.2)); } 95% { transform: translateX(0); } 97% { transform: translateX(calc(var(--x) * var(--cut, 1))); } }
 @media (max-width: 760px) { .il-poster { --u: 1.95vw; } .il-side { display: none; } .il-poster { height: auto; padding-top: calc(66 * var(--u)); } .ev-poster { position: relative; right: auto; top: auto; width: auto; margin: 6vh 24px 0; } .ev-copy { padding: 18px; gap: 8px; } .ev-copy strong { font-size: 7vw; } [data-theme="neon"] .interlude { padding: 14vh 0; } }
 @media (prefers-reduced-motion: reduce) { .gl i, .gc { animation: none; } }
 /* computers: a bigger WELCOME and globe */
@@ -1312,3 +1312,14 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
 /* the dashboard as a page of its own, with its name in the menu */
 .dash-top { padding-top: 0 !important; margin-top: 0 !important; }
 .menu-list.has-own { gap: clamp(3px, .9vh, 12px); } .menu-list.has-own .m-label { font-size: clamp(30px, min(6.6vw, 8.8vh), 84px); }
+
+/* ------------------------------------------------------------ glitch strength, for the whole site.
+   --cut is how far the slices slide (0 = none); the shadows are the pink and green edges */
+.gl.g1 { --cut: .4; } .il-people .gl.g2 { --cut: .1; }
+:is(.gt, .moments-head, .jb-word, .ct-turn) .gl.g2 { --cut: .07 !important; }
+.join-big > summary:hover .gl.g2, .jb-out:hover .gl.g2 { --cut: .13 !important; }
+.gl i { text-shadow: -.013em 0 0 var(--n2), .016em 0 0 var(--n1); animation-duration: 10s; }
+.gl.g2 i, :is(.gt, .moments-head, .jb-word) .gl.g2 i { text-shadow: -.008em 0 0 var(--n2), .01em 0 0 var(--n1) !important; }
+.gt-echo { opacity: .4; transform: translate(.022em, .045em); }
+.gc { animation-duration: 12s; }
+.st-name a:is(:hover, :focus-visible), .pe h3 a:is(:hover, :focus-visible) { text-shadow: -.015em 0 0 var(--n2), .035em .03em 0 var(--hot); }
