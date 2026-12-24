@@ -128,6 +128,18 @@ class Calendar(unittest.TestCase):
         self.assertIn(f'href="/e/{eid}"', Browser().go("/calendar").text)
 
 
+class BusyDay(unittest.TestCase):
+    def test_many_on_one_day(self):
+        b = club("Busy Club")
+        for n in range(7):
+            b.go("/club/event", {"title": f"Busy {n}", "kind": "talk", "starts_at": f"2031-05-05T{9 + n:02}:00", "ends_at": f"2031-05-05T{9 + n:02}:50"})
+        page = Browser().go("/calendar?m=2031-05").text
+        self.assertIn("+ 5 more", page)
+        tones = re.findall(r'class="cal-ev (t\d)', page)
+        self.assertEqual(len(tones), 7)
+        self.assertTrue(all(x != y for x, y in zip(tones, tones[1:])), tones)
+
+
 class Editing(unittest.TestCase):
     def test_edit(self):
         b = club("Edit Club")

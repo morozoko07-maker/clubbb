@@ -1293,7 +1293,9 @@ def page_calendar(con, query):
         day = max(a.date(), first)
         if last < first:
             continue
-        tone = f"t{e['club_id'] % 4}" + (" is-off" if e["cancelled"] else " is-over" if b < datetime.now() else "")
+        used = [t for _, _, t in days.get(day, [])]          # events on one day get different colours
+        hue = next((h for h in (f"t{(e['club_id'] + k) % 4}" for k in range(4)) if not any(t.startswith(h) for t in used)), f"t{(int(used[-1][1]) + 1) % 4}" if used else "t0")
+        tone = hue + (" is-off" if e["cancelled"] else " is-over" if b < datetime.now() else "")
         listing.append((day, a, b, e, tone))
         while day <= last and day < after:
             days.setdefault(day, []).append((a, e, tone))
@@ -1302,14 +1304,19 @@ def page_calendar(con, query):
     for n in range((after - first).days):
         d = first + timedelta(days=n)
         on = days.get(d, [])
-        links = "".join(f'<a class="cal-ev {tone}" href="/e/{e["id"]}" data-bloom><b>{esc(e["title"])}</b><span>{"Cancelled" if e["cancelled"] else f"{a:%H:%M}"}</span></a>' for a, e, tone in on)
-        jump = f'<a class="cal-jump {on[0][2]}" href="#e{on[0][1]["id"]}" aria-label="{d:%d %B}, {len(on)} event{"s" if len(on) > 1 else ""}">{d.day}{"<i></i>" * min(len(on), 3) if len(on) > 1 else ""}</a>' if on else ""
-        cells += f'<li class="cal-day{" has-ev" if on else ""}{" is-today" if d == today else ""}"{" aria-current=date" if d == today else ""}><time datetime="{d}">{d.day}</time>{jump}{links}</li>'
+        block = lambda a, e, tone: (f'<a class="cal-ev {tone}" href="/e/{e["id"]}" title="{esc(e["title"])}" data-bloom><b>{esc(e["title"])}</b>'
+                                    f'<span>{"Cancelled" if e["cancelled"] else f"{a:%H:%M}"}</span></a>')
+        links = "".join(block(*x) for x in (on if len(on) < 4 else on[:2]))
+        if len(on) > 3:
+            links += f'<details class="cal-more"><summary>+ {len(on) - 2} more</summary><div>{"".join(block(*x) for x in on[2:])}</div></details>'
+        bands = "".join(f'<i class="{t}"></i>' for _, _, t in on[:4]) if len(on) > 1 else ""
+        jump = f'<a class="cal-jump {on[0][2]}" href="#e{on[0][1]["id"]}" aria-label="{d:%d %B}, {len(on)} event{"s" if len(on) > 1 else ""}">{bands}<b>{d.day}</b></a>' if on else ""
+        cells += f'<li class="cal-day{" has-ev" if on else ""}{" n-many" if len(on) > 2 else " n-two" if len(on) == 2 else ""}{" is-today" if d == today else ""}"{" aria-current=date" if d == today else ""}><time datetime="{d}">{d.day}</time>{jump}{links}</li>'
     cells += "<li class=\"cal-pad\" aria-hidden=\"true\"></li>" * (-(first.weekday() + (after - first).days) % 7)
     items = "".join(
-        f'<li id="e{e["id"]}"><a class="{tone}" href="/e/{e["id"]}" data-bloom><time datetime="{esc(e["starts_at"])}"><b>{a:%d}</b>{a:%a}</time>'
+        f'<li id="e{e["id"]}"{" class=same" if n and listing[n - 1][0] == day else ""}><a class="{tone}" href="/e/{e["id"]}" data-bloom><time datetime="{esc(e["starts_at"])}"><b>{a:%d}</b>{a:%a}</time>'
         f'<span><b>{esc(e["title"])}</b>{"Cancelled" if e["cancelled"] else f"{a:%H:%M}"}{", " + esc(e["venue"]) if e["venue"] else ""}<br>{esc(e["club_name"])}</span></a></li>'
-        for _, a, b, e, tone in listing)
+        for n, (day, a, b, e, tone) in enumerate(listing))
     body = page_hero("Calendar", script="what is on, and when") + f"""
 <section class="cal" id="month">
   <div class="cal-head"><h2>{first:%B} <span>{first:%Y}</span></h2>

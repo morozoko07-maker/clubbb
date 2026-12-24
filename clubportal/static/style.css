@@ -1245,7 +1245,6 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
   .cal-grid li { min-height: 0; aspect-ratio: 1 / 1.05; }
   .cal-day time { margin: auto; padding: 0; } .cal-day.has-ev time, .cal-ev { display: none; }
   .cal-jump { flex: 1; position: relative; display: flex !important; align-items: center; justify-content: center; background: var(--bg-t); color: var(--on-t); font: 800 16px/1 var(--headline); text-decoration: none; }
-  .cal-jump i { position: absolute; bottom: 6px; left: calc(50% - 6px); width: 4px; height: 4px; border-radius: 50%; background: currentColor; } .cal-jump i + i { left: calc(50% + 2px); } .cal-jump i + i + i { left: calc(50% + 10px); }
   .cal .cal-list { display: grid !important; gap: 10px; margin-top: 28px; }
   .cal-list li { scroll-margin-top: 90px; }
   .cal-list a { display: grid; grid-template-columns: 62px 1fr; gap: 14px; padding: 16px; background: var(--bg-t); color: var(--on-t); text-decoration: none; font: 400 17px/1.3 var(--script); }
@@ -1282,3 +1281,27 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
 @media (max-width: 760px) { td .ev-tools { flex-direction: column; min-width: 108px; } td .ev-tools .btn { min-height: 44px; } .off-tape { width: 124vw; margin: 9vw -12vw; } }
 .door-find { display: block; width: min(880px, calc(100% - 40px)); margin: 0 auto 20px; } .door-count b { margin-right: .12em; } .door-names .btn { white-space: nowrap; }
 @media (min-width: 761px) and (max-width: 1260px) { .cal-ev { padding: 8px 6px; } .cal-ev b { font-size: clamp(7.5px, .82vw, 10.5px); letter-spacing: -.03em; } }
+/* several events on one day: every week keeps the same height, and each event is a slim strip */
+.cal-grid { grid-auto-rows: 1fr; } .cal-grid li { min-width: 0; }
+.cal-ev + .cal-ev { border-top: 3px solid var(--bg); }
+.n-two .cal-ev { padding: 6px 9px; gap: 3px; justify-content: center; } .n-two .cal-ev b { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: clamp(8px, .8vw, 11px); } .n-two .cal-ev span { font-size: 15px; }
+.n-many .cal-ev { flex: 1 0 28px; flex-direction: row-reverse; align-items: center; justify-content: flex-end; gap: 8px; padding: 3px 9px; }
+.n-many .cal-ev b { flex: 1; min-width: 0; font-size: clamp(8px, .76vw, 10.5px); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .n-many .cal-ev span { flex: none; font-size: 14px; }
+.cal-more { position: relative; flex: 1 0 28px; display: flex; border-top: 3px solid var(--bg); background: var(--ink); color: var(--bg); }
+.cal-more summary { flex: 1; display: flex; align-items: center; padding: 3px 9px; font: 800 10px/1.3 var(--headline); text-transform: uppercase; cursor: pointer; list-style: none; } .cal-more summary::-webkit-details-marker { display: none; }
+.cal-more > div { position: absolute; z-index: 5; top: 100%; right: -1px; width: max(100%, 250px); display: flex; flex-direction: column; border: 3px solid var(--ink); background: var(--bg); }
+.cal-more .cal-ev { min-height: 44px; } .cal-more .cal-ev b { white-space: normal; } .cal-more .is-over, .cal-more .is-off { background: var(--bg); }
+@media (max-width: 760px) {
+  .cal-grid { grid-auto-rows: auto; } .cal-more { display: none; }
+  .cal-jump > b { font: inherit; } .n-two .cal-jump, .n-many .cal-jump { flex-direction: column; background: none; align-items: stretch; }
+  .cal-jump i { flex: 1; background: var(--bg-t); } .cal-jump i.is-over { background: none; }
+  .cal-jump i ~ b { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); min-width: 26px; padding: 6px 4px; background: #0b0b0c; color: #fff; text-align: center; font-size: 12px; }
+  .cal .cal-list li.same { margin-top: -7px; } .cal-list li.same time > b, .cal-list li.same time { visibility: hidden; }
+}
+@media (min-width: 761px) {
+  .cal-grid :is(.n-two, .n-many) .cal-ev b { font: 400 clamp(14px, 1.35vw, 18px)/1.12 var(--script); letter-spacing: 0; word-spacing: 0; text-transform: none; }
+  .cal-grid :is(.n-two, .n-many) .cal-ev span { font-size: clamp(12px, 1.05vw, 14px); opacity: .8; }
+  .n-two .cal-ev, .n-many .cal-ev { padding-left: 8px; padding-right: 6px; } .n-many .cal-ev { gap: 7px; }
+}
+@media (min-width: 761px) { .cal-grid .n-many .cal-ev b { font-size: clamp(13.5px, 1.2vw, 16px); } .cal-grid .n-many .cal-ev span { font-size: 12px; } .n-many .cal-ev { gap: 6px; } .cal-more[open] summary { background: var(--n1); color: #0b0b0c; } .cal-more .cal-ev b { white-space: normal; } }
+.cal-grid li:nth-child(7n+1) .cal-more > div { right: auto; left: -1px; }
