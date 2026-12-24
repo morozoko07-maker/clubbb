@@ -1215,3 +1215,4 @@ main > form { margin-bottom: 60px; }
 .tape { justify-content: flex-start; padding-left: 10vw; } .tape:first-child { top: calc(50% - 38px); } .tape:last-child { top: calc(50% + 38px); }
 main .neon-stage .neon-play.mono { font: 800 10px/1 var(--headline) !important; letter-spacing: 0 !important; }
 @media (max-width: 760px) { .tape { padding-left: 19vw; } .tape:first-child { top: calc(50% - 34px); transform: rotate(9deg); } .tape:last-child { top: calc(50% + 34px); transform: rotate(-8deg); } .tape b { font-size: 15px; } }
+@media (max-width: 760px) { .section-head { flex-wrap: wrap; } .section-head a.mono { min-width: 0; } }
