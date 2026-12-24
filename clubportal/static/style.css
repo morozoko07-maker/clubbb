@@ -1197,7 +1197,7 @@ main > form { margin-bottom: 60px; }
 .tape b { font: 800 clamp(16px, 1.7vw, 25px)/1 var(--headline); letter-spacing: -.01em; text-transform: uppercase; }
 .tape span span { font: 400 clamp(18px, 1.8vw, 26px)/1 var(--script); }
 .tape i { flex: none; width: 13px; height: 13px; background: #fff; -webkit-mask: var(--spark) center / contain no-repeat; mask: var(--spark) center / contain no-repeat; }
-.tape:hover, .tape:focus-visible { filter: brightness(1.2); z-index: 1; } .tape:hover .tape-run { transform: translateX(-28px); }
+.tape:hover, .tape:focus-visible { filter: brightness(1.2); } .tape:last-child { z-index: 1; } .tape:hover .tape-run { transform: translateX(-28px); }
 .tape:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
 /* the other little buttons: a foil edge, foil all over when chosen or pointed at */
 .btn-ghost, .chip { position: relative; border: 1px solid transparent !important; border-radius: 0; background: linear-gradient(var(--bg), var(--bg)) padding-box, var(--foil) border-box !important; color: var(--ink) !important; }
