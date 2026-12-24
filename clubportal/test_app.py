@@ -115,6 +115,14 @@ class Pages(unittest.TestCase):
         self.assertNotRegex(b.text, r"<script(?![^>]*src=)|\son\w+=")
 
 
+class LoginAndRegister(unittest.TestCase):
+    def test_apart(self):
+        login, reg = Browser().go("/login").text, Browser().go("/register").text
+        self.assertNotIn('href="/organise"', login)
+        self.assertIn('href="/organise"', reg)
+        self.assertIn('action="/register"', reg)
+
+
 class Calendar(unittest.TestCase):
     def test_months(self):
         for month, days in (("2027-01", 31), ("2028-02", 29), ("2026-12", 31)):

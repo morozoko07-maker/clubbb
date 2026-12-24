@@ -1631,15 +1631,17 @@ def page_registrations(con, query):
 def page_register(con, error=""):
     body = f"""
 {page_hero("Register", "How to register", "start one")}
+<nav class="join-as reg-as" aria-label="What do you want to register?"><a href="#form"><strong>Running a club?</strong><span>Register it and get a page ↓</span></a>
+  <a href="/organise" data-bloom><strong>Just posting events?</strong><span>Make an events login, no club needed →</span></a></nav>
 <section class="steps steps-wide" data-reveal data-branch data-label="Steps">
   <ol>
     <li><span class="mono">01</span><strong>Fill the form</strong><p>Name, category, one line about the club, a club email and a password. You need the campus code from the posters or your class group.</p></li>
-    <li><span class="mono">02</span><strong>Log in any time</strong><p>Use Club login with your club email and password. You also get a one-time backup link; keep it safe.</p></li>
+    <li><span class="mono">02</span><strong>Log in any time</strong><p>Use Login in the menu with your club email and password. You also get a one-time backup link; keep it safe.</p></li>
     <li><span class="mono">03</span><strong>Wait for approval</strong><p>An administrator checks the club is real, then it joins the other clubs.</p></li>
     <li><span class="mono">04</span><strong>Post events</strong><p>From your dashboard, publish events, add your own posters, and read applications.</p></li>
   </ol>
 </section>
-<div class="reg">
+<div class="reg" id="form">
 <section class="sheet open" data-reveal data-branch data-label="Register">
 {error}
 <form class="form" method="post" action="/register" enctype="multipart/form-data" data-club-preview>
@@ -1702,7 +1704,7 @@ def page_organise(con, error="", form=None):
   <p>Already have one? <a href="/login">Log in</a><br>Running a club? <a href="/register">Register it</a></p>
 </aside>
 </div>"""
-    return 200, layout("Events login", body, "login")
+    return 200, layout("Events login", body, "register")
 
 
 def handle_organise(con, form):
@@ -2786,16 +2788,13 @@ def page_login(con, error="", email=""):
     body = f"""
 {page_hero("Login", "", "clubs and events")}
 <section class="sheet open" data-reveal data-branch data-label="Login">
-  <p class="mono sheet-h">Clubs and event organisers log in here</p>
   {error}
   <form class="form" method="post" action="/login">
     <label class="field"><span>Email</span><input name="email" type="email" required maxlength="120" autocomplete="username" value="{esc(email)}"></label>
     <label class="field"><span>Password</span><input name="password" type="password" required autocomplete="current-password"></label>
     <button class="btn" type="submit">Log in</button>
   </form>
-  <div class="join-as"><a href="/organise" data-bloom><strong>Just posting events?</strong><span>Make an events login, no club needed →</span></a>
-    <a href="/register" data-bloom><strong>Running a club?</strong><span>Register it and get a page →</span></a></div>
-  <p class="muted small">Forgot the password? Open your backup link and set a new one, or ask the admin.</p>
+  <p class="muted small">Forgot the password? Open your backup link and set a new one, or ask the admin.<br>New here? <a href="/register" data-bloom>Register</a></p>
 </section>"""
     return 200, layout("Login", body, "login")
 

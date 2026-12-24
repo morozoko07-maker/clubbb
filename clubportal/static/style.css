@@ -1308,3 +1308,4 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
 @keyframes rise-up { from { transform: translateY(40px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .cal-sheet { animation: none; } }
 .cal-sheet p, .cal-busy summary .n { word-spacing: .22em; }
+.reg-as { width: min(1120px, calc(100% - 2 * clamp(18px, 4vw, 48px))); margin: 0 auto 7vh; } #form { scroll-margin-top: 80px; }
