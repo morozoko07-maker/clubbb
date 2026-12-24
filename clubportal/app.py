@@ -1391,7 +1391,7 @@ def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=Fa
       <label class="field"><span>A line or two about it</span><textarea name="caption" rows="2" maxlength="300">{d('caption')}</textarea></label>
       <button class="btn" type="submit">Add memory</button>
     </form>
-    <p class="mem-note">To remove one, use <a href="/club#highlights">your dashboard</a>.</p></details>"""
+    <p class="mem-note">To remove one, use <a href="/club?tab=photos">your dashboard</a>.</p></details>"""
     else:
         add = '<p class="mem-note">Run this club? <a href="/login" data-bloom>Log in</a> to add memories and photos.</p>'
     cards = (f'<div class="moments-row">{"".join(hl_card(h, False, i) for i, h in enumerate(rows))}</div>' if rows
@@ -1777,7 +1777,8 @@ def signup_line(cfg: dict) -> str:
     return "Asks name, email" + "".join(", " + esc(a[:1].lower() + a[1:] if a in [v[0] for v in ASKS.values()] else a) for a in asked)
 
 
-def page_manage(con, token, notice="", error="", draft=None, clashes=None):
+def page_manage(con, token, notice="", error="", draft=None, clashes=None, tab=""):
+    REQ.bad = bool(error)
     club = club_by_token(con, token)
     if not club:
         return 404, layout("Not found", '<h1>Invalid manage link</h1>')
@@ -1812,13 +1813,13 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th></th><th>When</th><th>Venue</th><th>Signed up</th><th>Reminders</th></tr></thead><tbody>'
            + "".join(rows) + "</tbody></table></div>") if rows else '<p class="muted">No upcoming events yet.</p>'
     posters = "" if club["role"] == "events" else (
-        f'<details class="card poster-edit" open><summary>{"Change your" if club["poster"] else "Add your own"} club poster</summary>'
-        f'<form class="form" method="post" action="{base_url(token)}/poster#posters" enctype="multipart/form-data">'
+        f'<details class="card poster-edit" id="club-poster"><summary>{"Change your" if club["poster"] else "Add your own"} club poster</summary>'
+        f'<form class="form" method="post" action="{base_url(token)}/poster" enctype="multipart/form-data">'
         + poster_field(club["poster"], "Club poster (any shape)", "Replaces the poster we draw for you on your page, the Clubs page and Club registrations. Shown whole, never cropped.")
         + '<button class="btn" type="submit">Save club poster</button></form></details>')
-    posters += "".join(
+    ev_posters = "".join(
         f'<details class="card poster-edit"><summary>{"Change the" if e["poster"] else "Add a"} poster: {esc(e["title"])}</summary>'
-        f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/poster#posters" enctype="multipart/form-data">'
+        f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/poster" enctype="multipart/form-data">'
         + poster_field(e["poster"], "Poster (any shape)", "Shown whole, never cropped.")
         + '<button class="btn" type="submit">Save poster</button></form></details>' for e in mine)
     signups = "".join(
@@ -1850,17 +1851,15 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     past_photos = "".join(photo_form(e) for e in past) or '<p class="muted">Your events appear here once they have started.</p>'
     solo = club["role"] == "events"
     joining = "" if solo else f"""<section class="section" id="applications">
-  <h2>How students apply</h2>
-  <p class="muted small">{"This is the form behind Apply to join on your page." if club["join_open"] else "Applications are closed. Turn on Accept applications above to use this."}</p>
+  <p class="muted small">{"This is the form behind Apply to join on your page." if club["join_open"] else "Applications are closed. Turn on Accept applications under Page to use this."}</p>
   {error if d.get("_club") else ""}
-  <form class="form card" method="post" action="{base_url(token)}/signup#applications">
+  <form class="form card" method="post" action="{base_url(token)}/signup">
     {signup_editor(read_signup(d)[0] if d.get("_club") else signup_of(club), club=True)}
     <button class="btn" type="submit">Save application form</button>
   </form>
 </section>"""
     if solo:
         profile = f"""<section class="section">
-  <h2>Your details</h2>
   <form class="form card" method="post" action="{base_url(token)}/profile">
     <div class="grid two">
       <label class="field"><span>Name shown on your events</span><input name="name" value="{esc(club['name'])}" required maxlength="80"></label>
@@ -1871,7 +1870,6 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
 </section>"""
     else:
         profile = f"""<section class="section" id="page">
-  <h2>Page</h2>
   <form class="form card" method="post" action="{base_url(token)}/profile" enctype="multipart/form-data">
     <div class="grid two">
       <label class="field"><span>Name</span><input name="name" value="{esc(club['name'])}" required maxlength="80"></label>
@@ -1901,38 +1899,23 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
         confirm = (clash_html(clashes) + '<label class="check"><input type="checkbox" name="confirm_clash" value="1"> '
                    'I have seen the clash and still want to publish</label>'
                    '<p class="muted small">Choose the cover and poster again if you picked them.</p>')
-    body = f"""
-{page_hero(club['name'], "Dashboard", "your events" if solo else "your club", "gt-clear")}
-<section class="hero compact dash-top">
-  <p class="lede">{f"Add events, then add photos once they are over. {evs} events so far." if solo else f"Edit the page, add events, and read applications. {evs} events · {apps} applications."}</p>
-  {status}{"" if "Poster" in notice else notice}{"" if d.get("_event") or d.get("_club") else error}
-</section>
-
-<nav class="dash-nav" aria-label="Dashboard"><a href="#posters">Posters</a>{"" if solo else '<a href="#page">Page</a><a href="#applications">Applications</a>'}<a href="#events">Events</a><a href="#add-event">Add an event</a><a href="#past-photos">Photos</a><a href="#highlights">Winners</a><a href="#login">Login</a><a href="{base_url(token)}/people">People →</a></nav>
-
-<section class="section" id="posters">
-  <h2>Posters</h2>
-  {notice if "Poster" in notice else ""}
-  {posters or '<p class="muted">Add an event first, then give it a poster here.</p>'}
-</section>
-
-{profile}
-{joining}
-
-<section class="section" id="events">
-  <h2>Your upcoming events</h2>
-  {own}
-  {signups}
-</section>
-
-<section class="section" id="past-photos">
-  <h2>Photos from past events</h2>
-  <p class="muted small">They show under Past on the Events page, and on the page of the event.</p>
-  {past_photos}
-</section>
-
-<section class="section" id="add-event">
-  <h2>Add an event</h2>
+    tab = dash_tab(tab, solo, bool(src))
+    base = base_url(token)
+    n_people = apps + con.execute("select count(*) from rsvps r join events e on e.id=r.event_id where e.club_id=?", (club["id"],)).fetchone()[0]
+    says = notice + error if not (d.get("_event") or d.get("_club")) else notice
+    if tab == "home":
+        tiles = [("events", "Events", f"{len(mine)} coming up. Edit, cancel, door list."), ("new", "Add an event", "Put something on the calendar."),
+                 ("people", "People", f"{n_people} {'person' if n_people == 1 else 'people'} signed up{'' if solo else ' or applied'}."),
+                 ("page", "Your details" if solo else "Club page", "Name and email." if solo else "Text, poster, photo and links."),
+                 ("apply", "Applications", "Open or close them, choose the questions."), ("photos", "Photos", "Add photos and winners after an event."),
+                 ("login", "Password", "Change it, or log out.")]
+        inside = '<ul class="dash-tiles">' + "".join(f'<li><a href="{dash_link(base, k)}"><b>{t}</b><span>{x}</span></a></li>' for k, t, x in tiles if not (solo and k == "apply")) + "</ul>"
+    elif tab == "events":
+        inside = f"""<section class="section">{own}<p><a class="btn btn-ghost" href="{base}?tab=new">+ Add an event</a></p></section>
+{f'<section class="section"><h2>Sign-up questions</h2><p class="muted small">What students fill in when they save a seat.</p>{signups}</section>' if signups else ''}
+{f'<section class="section"><h2>Event posters</h2><p class="muted small">Your own design for an event.</p>{ev_posters}</section>' if ev_posters else ''}"""
+    elif tab == "new":
+        inside = f"""<section class="section" id="add-event">
   <form class="form card" method="post" action="{base_url(token)}/event" enctype="multipart/form-data" data-clash-check>
     {copied}
     <div class="grid two">
@@ -1952,10 +1935,17 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     {poster_field("", "Event poster (optional, any shape)", "Your own design, shown whole on the event page, and on the home page when this is the next event. It is never cropped.")}
     <button class="btn" type="submit">Publish event</button>
   </form>
+</section>"""
+    elif tab == "page":
+        inside = (f'<section class="section">{posters}</section>' if posters else "") + profile
+    elif tab == "apply":
+        inside = joining
+    elif tab == "photos":
+        inside = f"""<section class="section" id="past-photos"><h2>Event photos</h2>
+  <p class="muted small">They show under Past on the Events page, and on the page of the event.</p>
+  {past_photos}
 </section>
-
-<section class="section" id="highlights">
-  <h2>Share moments and winners</h2>
+<section class="section" id="highlights"><h2>Share moments and winners</h2>
   <form class="form card" method="post" action="{base_url(token)}/highlight" enctype="multipart/form-data">
     <label class="field"><span>Which event?</span>
       <select name="event_id">{''.join(f'<option value="{e["id"]}">{esc(e["title"])} · {fmt_dt(e["starts_at"], with_time=False)}</option>' for e in past)}
@@ -1973,10 +1963,9 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     <button class="btn" type="submit">Share</button>
   </form>
   {mine_hl}
-</section>
-
-<section class="section" id="login">
-  <h2>{"Login" if solo else "Club login"}</h2>
+</section>"""
+    else:
+        inside = f"""<section class="section" id="login">
   <form class="form card" method="post" action="{base_url(token)}/password">
     <p class="muted small">{"Change the password for <strong>" + esc(club["email"]) + "</strong>." if club["pw_hash"] else "Set a password so you can log in at <a href='/login'>Club login</a> with <strong>" + (esc(club["email"]) or "your club email") + "</strong>."}</p>
     {'<label class="field"><span>Current password</span><input name="current" type="password" required autocomplete="current-password"></label>' if club["pw_hash"] and isinstance(token, int) else ''}
@@ -1987,13 +1976,42 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     <button class="btn" type="submit">Save password</button>
   </form>
   {'<form method="post" action="/logout"><button class="btn btn-ghost" type="submit">Log out</button></form>' if isinstance(token, int) else ''}
-</section>
-
-<section class="section">
-  <div class="section-head"><h2>People</h2><a class="mono" href="{base_url(token)}/people">{"Who signed up" if solo else "Applications and sign-ups"} →</a></div>
-</section>
-"""
+</section>"""
+    top = page_hero(club["name"], "Dashboard", "your events" if solo else "your club", "gt-clear") if tab == "home" else ""
+    body = f"""{top}{dash_nav(club, token, tab, says + (status if tab == "home" else ""))}
+{inside}"""
     return 200, layout(club["name"], body, "club")
+
+
+DASH = [("home", "Home", "Home"), ("events", "Events", "Events"), ("new", "Add event", "Add an event"), ("people", "People", "People"), ("page", "Page", "Club page"),
+        ("apply", "Applications", "Applications"), ("photos", "Photos", "Photos and winners"), ("login", "Password", "Password")]
+
+
+def dash_link(base: str, tab: str) -> str:
+    return base if tab == "home" else f"{base}/people" if tab == "people" else f"{base}?tab={tab}"
+
+
+def dash_tab(tab: str, solo: bool, copying: bool) -> str:
+    """Which part of the dashboard to show. After a form is sent, the part that the form belongs to."""
+    path = getattr(REQ, "path", "")
+    for end, part in ((r"/event", "new" if getattr(REQ, "bad", False) else "events"), (r"/event/\d+/(poster|signup)", "events"), (r"/event/\d+/photos", "photos"),
+                      (r"/highlight(/\d+/delete)?", "photos"), (r"/(profile|poster)", "page"), (r"/signup", "apply"), (r"/password", "login")):
+        if re.fullmatch(r"/(club|manage/[A-Za-z0-9_-]+)" + end, path):
+            return part
+    if copying:
+        return "new"
+    known = [k for k, _, _ in DASH if k != "people" and not (solo and k == "apply")]
+    return tab if tab in known else "home"
+
+
+def dash_nav(club, token, tab: str, says: str = "", title: str = "") -> str:
+    """The bar at the top of every dashboard page, then the name of the part you are in."""
+    solo, base = club["role"] == "events", base_url(token)
+    links = "".join(f'<a href="{dash_link(base, k)}"{" aria-current=page" if k == tab else ""}>{"Details" if solo and k == "page" else short}</a>'
+                    for k, short, _ in DASH if not (solo and k == "apply"))
+    name = title or next(("Your details" if solo and k == "page" else long) for k, _, long in DASH if k == tab)
+    head = "" if tab == "home" else f'<h1 class="dash-h">{esc(name)}</h1>'
+    return f'<div class="dash{" at-home" if tab == "home" else ""}"><nav class="dash-nav" aria-label="Dashboard">{links}</nav>{head}{says}</div>'
 
 
 def answer_table(rows: list) -> tuple:
@@ -2063,8 +2081,7 @@ def page_people(con, token):
         blocks += block(e["title"], rows, str(e["id"]), away or "Nobody has signed up yet.",
                         f'<p class="muted small">{fmt_dt(e["starts_at"])}</p>')
     body = f"""
-<p class="crumb"><a href="{base}">Dashboard</a> / People</p>
-<h1>{esc(club['name'])}: people</h1>
+{dash_nav(club, token, "people")}
 {blocks or '<p class="muted">Add an event and the people who sign up will be listed here.</p>'}
 """
     return 200, layout("People", body, "club")
@@ -2439,7 +2456,7 @@ def event_tools(token, e, edit: bool = True) -> str:
     at, name = f'{base_url(token)}/event/{e["id"]}', esc(e["title"])
     door = "" if signup_of(e)["mode"] == "link" else f'<a class="btn btn-ghost" href="{at}/door" aria-label="Door list for {name}">Door list</a>'
     return ('<div class="ev-tools">' + (f'<a class="btn btn-ghost" href="{at}/edit" aria-label="Edit {name}">Edit</a>' if edit else "") + door
-            + f'<a class="btn btn-ghost" href="{base_url(token)}?copy={e["id"]}#add-event" aria-label="Copy {name}">Copy</a></div>')
+            + f'<a class="btn btn-ghost" href="{base_url(token)}?copy={e["id"]}" aria-label="Copy {name}">Copy</a></div>')
 
 
 def own_event(con, token, eid):
@@ -2470,10 +2487,8 @@ def page_edit_event(con, token, eid, error="", draft=None, clashes=None):
     <p class="muted small">The event stays up with Cancelled across it, so nobody turns up by mistake. Sign-up closes{" and everyone who signed up gets an email" if EMAIL_ON else ""}. You can undo this.</p>
     <button class="btn btn-ghost" type="submit">Cancel the event</button></form></details></section>"""
     body = f"""
-<p class="crumb"><a href="{base}#events">Dashboard</a> / Edit event</p>
-<h1>Edit: {esc(ev['title'])}</h1>
+{dash_nav(club, token, "events", error, "Edit " + ev["title"])}
 <section class="section">
-  {error}
   <form class="form card" method="post" action="{base}/event/{eid}/edit" enctype="multipart/form-data" data-clash-check data-event="{eid}">
     <div class="grid two">
       <label class="field"><span>Title</span><input name="title" required maxlength="120" value="{v('title')}"></label>
@@ -2491,7 +2506,7 @@ def page_edit_event(con, token, eid, error="", draft=None, clashes=None):
     {f'<p class="muted small">{going} {"person has" if going == 1 else "people have"} signed up. Email is not set up on this site, so please tell them yourself: their emails are on the <a href="{base}/people">People page</a>.</p>' if going and not EMAIL_ON else ''}
     <button class="btn" type="submit">Save changes</button>
   </form>
-  <p class="muted small">The poster and the sign-up questions are changed on the <a href="{base}#posters">dashboard</a>. <a href="/e/{eid}">See the event page</a></p>
+  <p class="muted small">The poster and the sign-up questions are changed under <a href="{base}?tab=events">Events</a>. <a href="/e/{eid}">See the event page</a></p>
   {event_tools(token, ev, edit=False)}
 </section>
 {stop}"""
@@ -2587,8 +2602,7 @@ def page_door(con, token, eid):
   <p class="muted small">Their seat goes to the next person on the waiting list.</p><button class="btn btn-ghost" type="submit">Remove</button></form></details>"""
     none = "People sign up for this event on your own page, so there is no list here." if signup_of(ev)["mode"] == "link" and not rows else "Nobody has signed up yet."
     body = f"""
-<p class="crumb"><a href="{base}#events">Dashboard</a> / Door list</p>
-<h1>{esc(ev['title'])}</h1>
+{dash_nav(club, token, "events", "", "Door list: " + ev["title"])}
 <section class="section door-list" id="door" data-door>
   <p class="door-count"><b>{came}</b> of {len(seats)} here</p>
   <p class="muted small">{fmt_dt(ev['starts_at'])}{", " + esc(ev["venue"]) if ev["venue"] else ""}. Tap a name off as people arrive; tap again to undo. Several people can do this at once.</p>
@@ -3022,6 +3036,7 @@ class App(BaseHTTPRequestHandler):
             pass
         REQ.out = []
         REQ.student_now, REQ.me = False, None
+        REQ.path = urllib.parse.urlsplit(self.path).path if self.command == "POST" else ""
         REQ.ip, REQ.https = self.client_address[0], False
         if TRUST_PROXY:                                   # the last address is the one our own proxy saw
             REQ.ip = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:60] or REQ.ip
@@ -3099,7 +3114,7 @@ class App(BaseHTTPRequestHandler):
                     club = session_club(con)
                     if not club:
                         return self.redirect("/login")
-                    return self.send(*(page_people(con, club["id"]) if path.endswith("people") else page_manage(con, club["id"], draft=copy_draft(con, club["id"], to_int((query.get("copy") or [""])[0])))))
+                    return self.send(*(page_people(con, club["id"]) if path.endswith("people") else page_manage(con, club["id"], draft=copy_draft(con, club["id"], to_int((query.get("copy") or [""])[0])), tab=(query.get("tab") or [""])[0])))
                 m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/(edit|door)", path)
                 if m:
                     club = None if m.group(1) else session_club(con)
@@ -3162,7 +3177,7 @@ class App(BaseHTTPRequestHandler):
                                      {"Content-Disposition": f'attachment; filename="{got[0]}.csv"', "Cache-Control": "no-store"})
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)", path)
                 if m:
-                    return self.send(*page_manage(con, m.group(1), draft=copy_draft(con, m.group(1), to_int((query.get("copy") or [""])[0]))))
+                    return self.send(*page_manage(con, m.group(1), draft=copy_draft(con, m.group(1), to_int((query.get("copy") or [""])[0])), tab=(query.get("tab") or [""])[0]))
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)/people", path)
                 if m:
                     return self.send(*page_people(con, m.group(1)))

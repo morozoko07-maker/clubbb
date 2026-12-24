@@ -1334,3 +1334,38 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
   .gt.gt-clear .gt-in, .gt.gt-clear.gt-page .gt-in { --gs: min(calc(90vw / (var(--len) * .98)), 14vw); }
   .moments-head h2 { font-size: 10vw !important; } .jb-word { font-size: 10.4vw; line-height: 1.04; }
 }
+
+/* ------------------------------------------------------------ the club dashboard: one part at a time.
+   Three kinds of text only: the part's title, sub-headings, and everything else */
+.dash { --t: 19px; position: relative; z-index: 3; width: min(980px, calc(100% - 40px)); margin: calc(96px + env(safe-area-inset-top)) auto 0; } .dash.at-home { margin-top: 0; }
+.dash .dash-nav { display: flex; flex-wrap: wrap; gap: 6px; width: auto; margin: 0 0 40px; padding: 0; border: 0; }
+.dash .dash-nav a { min-height: 46px; padding: 0 16px; border: 1px solid var(--border-strong); font: 400 var(--t)/1 var(--script); }
+.dash .dash-nav a:hover { border-color: var(--ink); } .dash .dash-nav a[aria-current] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.dash-h { margin: 0 0 18px; font: 800 clamp(28px, 4.6vw, 54px)/1.05 var(--headline); letter-spacing: -.03em; word-spacing: .1em; text-transform: uppercase; overflow-wrap: anywhere; }
+.dash .notice { font: 400 var(--t)/1.4 var(--script); letter-spacing: 0; text-transform: none; padding: 14px 16px; border: 0; background: var(--n2); color: #0b0b0c; } .dash .notice.err { background: #ff5a4a; color: #0b0b0c; } .dash .notice a { color: inherit; }
+main:has(> .dash) { --t: 19px; }
+main:has(> .dash) > :is(.section, details) { width: min(980px, calc(100% - 40px)); padding: 20px 0 34px; }
+main:has(> .dash) .section :is(h2, summary, .su-h), main:has(> .dash) > details > summary { margin: 0 0 10px; font: 400 28px/1.25 var(--script) !important; letter-spacing: 0; text-transform: none; color: var(--ink); }
+main:has(> .dash) :is(.muted, .small, .field > span, legend, .check, td, th, .su-now, .su-row label, .mem-note, .count, .tag, .ph-rm, .clash p, .clash li, .clash-ok) { font: 400 var(--t)/1.4 var(--script) !important; letter-spacing: 0 !important; text-transform: none !important; }
+main:has(> .dash) :is(.field > span, legend, th) { color: var(--muted); } main:has(> .dash) td.mono { white-space: nowrap; }
+main:has(> .dash) .card { padding: 0; border: 0; background: none; } main:has(> .dash) details.card { padding: 16px 0; border-top: 1px solid var(--border-strong); } main:has(> .dash) details.card > summary { margin: 0; cursor: pointer; }
+main:has(> .dash) .form .btn[type="submit"]:not(.btn-ghost) { width: auto; min-width: min(300px, 100%); padding: 18px 22px; border: 0; background: var(--ink); color: var(--bg) !important; font: 800 17px/1 var(--headline); }
+main:has(> .dash) .form .btn[type="submit"]:not(.btn-ghost):is(:hover, :focus-visible) { background: var(--n1); color: #0b0b0c !important; padding: 18px 22px; }
+main:has(> .dash) .btn-ghost { font: 400 var(--t)/1 var(--script) !important; letter-spacing: 0 !important; text-transform: none; }
+main:has(> .dash) .section-head { flex-wrap: wrap; } main:has(> .dash) .section-head a.mono { font: 400 var(--t)/1.3 var(--script) !important; letter-spacing: 0 !important; text-transform: none; color: var(--ink); text-underline-offset: 5px; }
+.dash-tiles { list-style: none; position: relative; z-index: 1; width: min(980px, calc(100% - 40px)); margin: 26px auto 12vh; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 12px; }
+.dash-tiles a { display: flex; flex-direction: column; justify-content: space-between; gap: 34px; height: 100%; min-height: 168px; padding: 20px; background: var(--n1); color: #0b0b0c; text-decoration: none; transition: transform .25s; } .dash-tiles a:hover, .dash-tiles a:focus-visible { transform: translateY(-5px); } .dash-tiles a:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.dash-tiles li:nth-child(4n+2) a { background: var(--n4); } .dash-tiles li:nth-child(4n+3) a { background: #3cf2a8; } .dash-tiles li:nth-child(4n+4) a { background: #2f4bff; color: #fff; }
+.dash-tiles b { font: 800 22px/1.1 var(--headline); letter-spacing: -.02em; word-spacing: .15em; text-transform: uppercase; } .dash-tiles span { font: 400 19px/1.3 var(--script); }
+@media (max-width: 760px) {
+  .dash { margin-top: calc(84px + env(safe-area-inset-top)); } .dash .dash-nav { flex-wrap: nowrap; overflow-x: auto; margin: 0 -20px 28px; padding: 0 20px 6px; scrollbar-width: none; } .dash .dash-nav a { flex: none; }
+  .dash-tiles { grid-template-columns: 1fr 1fr; gap: 8px; } .dash-tiles a { min-height: 150px; padding: 14px; gap: 18px; } .dash-tiles b { font-size: 16px; } .dash-tiles span { font-size: 17px; }
+}
+@media (prefers-reduced-motion: reduce) { .dash-tiles a { transition: none; } }
+main:has(> .dash) td.mono, main:has(> .dash) td:last-child { font-size: 19px !important; white-space: nowrap; } main:has(> .dash) .door-find { width: min(980px, calc(100% - 40px)); }
+main:has(> .dash) #login > form + form { margin-top: 22px; } .dash-tiles b { overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .dash .dash-nav { flex-wrap: wrap; overflow: visible; margin: 0 0 28px; padding: 0; gap: 5px; } .dash .dash-nav a { flex: 1 1 auto; justify-content: center; min-height: 44px; padding: 0 11px; font-size: 18px; }
+  .dash-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .dash-tiles b { font-size: 14px; }
+}
+main:has(> .dash) .tablewrap td.mono { font-size: 19px !important; }
