@@ -103,7 +103,7 @@ def tearDownModule():
 
 class Pages(unittest.TestCase):
     def test_open_pages(self):
-        for path in ("/", "/clubs", "/events", "/registrations", "/register", "/organise", "/contact", "/login", "/calendar.ics", "/healthz", "/static/style.css"):
+        for path in ("/", "/clubs", "/events", "/registrations", "/register", "/organise", "/contact", "/login", "/calendar", "/calendar.ics", "/healthz", "/static/style.css"):
             self.assertEqual(Browser().go(path).status, 200, path)
         self.assertEqual(Browser().go("/nope").status, 404)
 
@@ -113,6 +113,19 @@ class Pages(unittest.TestCase):
         self.assertIn("max-age", b.head["Strict-Transport-Security"])
         self.assertNotIn("Python", b.head["Server"])
         self.assertNotRegex(b.text, r"<script(?![^>]*src=)|\son\w+=")
+
+
+class Calendar(unittest.TestCase):
+    def test_months(self):
+        for month, days in (("2027-01", 31), ("2028-02", 29), ("2026-12", 31)):
+            page = Browser().go("/calendar?m=" + month)
+            self.assertEqual((page.status, page.text.count('class="cal-day')), (200, days))
+        for bad in ("", "?m=", "?m=2027-13", "?m=<b>", "?m=2099-12", "?m=2000-01"):
+            self.assertEqual(Browser().go("/calendar" + bad).status, 200, bad)
+
+    def test_event_shows(self):
+        eid = event(club("Dates Club"), "Marked Down")
+        self.assertIn(f'href="/e/{eid}"', Browser().go("/calendar").text)
 
 
 class SignUps(unittest.TestCase):

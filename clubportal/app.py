@@ -1205,13 +1205,67 @@ def page_events(con, query):
     events = upcoming_events(con, 60)
     body = (hero("Events", "", 0.4, script="what is on")
             + spiral([event_card3d(e) for e in events], "Events", "No upcoming events.")
-            + '<nav class="tapes" aria-label="Events">' + tape("/calendar.ics", "Get the calendar", "Every event in your phone") + tape("/organise", "Post your own event", "No club needed", " data-bloom") + "</nav>")
+            + '<nav class="tapes" aria-label="Events">' + tape("/calendar", "See the calendar", "Every event by date", " data-bloom") + tape("/organise", "Post your own event", "No club needed", " data-bloom") + "</nav>")
     past = past_events(con)
     if past:
         body += f"""<section class="past" id="past"><div class="moments-head" data-reveal><h2>{glitch("Past", "g2")}<span class="sr-only">Past events</span></h2><p>What already happened, newest first</p></div>
   <ol class="pe-list">{''.join(past_row(e) for e in past)}</ol></section>"""
     body += moments_section(hl_rows(con, "c.status='approved'")[:24], "Memories", "Winners and photos from every club")
     return 200, layout("Events", body, "events")
+
+
+def page_calendar(con, query):
+    """One month of events on a grid. On phones the grid shows colours and the list under it has the names."""
+    today = date.today()
+    m = re.fullmatch(r"(20\d\d)-(0[1-9]|1[0-2])", (query.get("m") or [""])[0])
+    if m:
+        first = date(int(m[1]), int(m[2]), 1)
+    else:                                            # the month of the next event, so it never opens empty
+        coming = upcoming_events(con, 1)
+        a = parse_dt(coming[0]["starts_at"]) if coming else None
+        first = (a.date() if a else today).replace(day=1)
+    after = (first + timedelta(days=32)).replace(day=1)
+    before = (first - timedelta(days=1)).replace(day=1)
+    rows = con.execute(
+        "select e.*, c.name as club_name, c.slug as club_slug, c.role as club_role from events e join clubs c on c.id=e.club_id "
+        "where c.status='approved' and e.starts_at < ? and (e.starts_at >= ? or e.ends_at >= ?) order by e.starts_at",
+        (after.isoformat(), first.isoformat(), first.isoformat())).fetchall()
+    days: dict = {}
+    listing = []
+    for e in rows:
+        a, b = event_span(e["starts_at"], e["ends_at"])
+        if not a:
+            continue
+        last = max(a.date(), (b - timedelta(hours=6)).date())      # a night that ends at 2 am belongs to one day
+        day = max(a.date(), first)
+        if last < first:
+            continue
+        tone = f"t{e['club_id'] % 4}" + (" is-over" if b < datetime.now() else "")
+        listing.append((day, a, b, e, tone))
+        while day <= last and day < after:
+            days.setdefault(day, []).append((a, e, tone))
+            day += timedelta(days=1)
+    cells = "<li class=\"cal-pad\" aria-hidden=\"true\"></li>" * first.weekday()
+    for n in range((after - first).days):
+        d = first + timedelta(days=n)
+        on = days.get(d, [])
+        links = "".join(f'<a class="cal-ev {tone}" href="/e/{e["id"]}" data-bloom><b>{esc(e["title"])}</b><span>{a:%H:%M}</span></a>' for a, e, tone in on)
+        jump = f'<a class="cal-jump {on[0][2]}" href="#e{on[0][1]["id"]}" aria-label="{d:%d %B}, {len(on)} event{"s" if len(on) > 1 else ""}">{d.day}{"<i></i>" * min(len(on), 3) if len(on) > 1 else ""}</a>' if on else ""
+        cells += f'<li class="cal-day{" has-ev" if on else ""}{" is-today" if d == today else ""}"{" aria-current=date" if d == today else ""}><time datetime="{d}">{d.day}</time>{jump}{links}</li>'
+    cells += "<li class=\"cal-pad\" aria-hidden=\"true\"></li>" * (-(first.weekday() + (after - first).days) % 7)
+    items = "".join(
+        f'<li id="e{e["id"]}"><a class="{tone}" href="/e/{e["id"]}" data-bloom><time datetime="{esc(e["starts_at"])}"><b>{a:%d}</b>{a:%a}</time>'
+        f'<span><b>{esc(e["title"])}</b>{a:%H:%M}{", " + esc(e["venue"]) if e["venue"] else ""}<br>{esc(e["club_name"])}</span></a></li>'
+        for _, a, b, e, tone in listing)
+    body = page_hero("Calendar", script="what is on, and when") + f"""
+<section class="cal" id="month">
+  <div class="cal-head"><h2>{first:%B} <span>{first:%Y}</span></h2>
+    <nav aria-label="Change month"><a href="/calendar?m={before:%Y-%m}#month">← {before:%b}</a><a href="/calendar?m={after:%Y-%m}#month">{after:%b} →</a></nav></div>
+  <ol class="cal-week" aria-hidden="true">{''.join(f"<li>{d}</li>" for d in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"))}</ol>
+  <ol class="cal-grid">{cells}</ol>
+  {f'<ol class="cal-list">{items}</ol>' if items else '<p class="cal-none">Nothing planned this month yet.</p>'}
+</section>"""
+    return 200, layout("Calendar", body, "events")
 
 
 def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=False):
@@ -2640,6 +2694,8 @@ class App(BaseHTTPRequestHandler):
                     return self.send(*page_clubs(con, query))
                 if path == "/events":
                     return self.send(*page_events(con, query))
+                if path == "/calendar":
+                    return self.send(*page_calendar(con, query))
                 if path == "/register":
                     return self.send(*page_register(con))
                 if path == "/organise":
