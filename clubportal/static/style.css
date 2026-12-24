@@ -1281,3 +1281,4 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
 .door-names .is-here .btn { background: #3cf2a8 !important; color: #0b0b0c !important; border-color: #3cf2a8 !important; }
 @media (max-width: 760px) { td .ev-tools { flex-direction: column; min-width: 108px; } td .ev-tools .btn { min-height: 44px; } .off-tape { width: 124vw; margin: 9vw -12vw; } }
 .door-find { display: block; width: min(880px, calc(100% - 40px)); margin: 0 auto 20px; } .door-count b { margin-right: .12em; } .door-names .btn { white-space: nowrap; }
+@media (min-width: 761px) and (max-width: 1260px) { .cal-ev { padding: 8px 6px; } .cal-ev b { font-size: clamp(7.5px, .82vw, 10.5px); letter-spacing: -.03em; } }
