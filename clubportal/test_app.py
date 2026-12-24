@@ -125,7 +125,7 @@ class Calendar(unittest.TestCase):
 
     def test_event_shows(self):
         eid = event(club("Dates Club"), "Marked Down")
-        self.assertIn(f'href="/e/{eid}"', Browser().go("/calendar").text)
+        self.assertIn(f'href="/e/{eid}"', Browser().go("/calendar?m=" + one("select starts_at from events where id=?", eid)[0][:7]).text)
 
 
 class BusyDay(unittest.TestCase):
