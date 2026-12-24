@@ -1390,6 +1390,8 @@ def page_event(con, eid, notice="", draft=None, done=False):
   <p class="muted small">Calendar files come with alerts a day and an hour before.</p>
   {remind_email}
 </section>""" if upcoming else ""
+    me = session_club(con)
+    edit = f' · <a href="/club/event/{eid}/edit">Edit this event</a>' if me and me["id"] == ev["club_id"] else ""
     body = f"""
 <div style="--club:{safe_accent(ev['club_accent'])}">
 {page_hero(ev['title'], ev['kind'])}
@@ -1397,7 +1399,7 @@ def page_event(con, eid, notice="", draft=None, done=False):
 {'<div class="with-poster">' + poster_figure(ev["poster"], ev["title"]) if ev["poster"] else ''}
 <section class="club-info" data-reveal data-branch data-label="Details">
   <p class="meta mono">{fmt_dt(ev['starts_at'])}{ends} · {esc(ev['venue'] or 'Venue TBA')}{' · ' + capacity_line if capacity_line else ''}</p>
-  <p class="mono">{host_link(ev, " →")}</p>
+  <p class="mono">{host_link(ev, " →")}{edit}</p>
 
   <div class="prose">{paragraphs(ev['description'])}</div>
 </section>
@@ -1667,9 +1669,9 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
             hard = [c for c in cl if c["same_venue"]]
             mark = (f'<span class="tag hard">venue clash: {esc(hard[0]["title"])}</span>' if hard
                     else f'<span class="tag">overlaps {len(cl)} event{"s" if len(cl) != 1 else ""}</span>')
-        rows.append(f'<tr><td><a href="/e/{e["id"]}">{esc(e["title"])}</a> {mark}</td><td class="mono">{fmt_dt(e["starts_at"])}</td>'
+        rows.append(f'<tr><td><a href="/e/{e["id"]}">{esc(e["title"])}</a> {mark}</td><td><a class="btn btn-ghost" href="{base_url(token)}/event/{e["id"]}/edit" aria-label="Edit {esc(e["title"])}">Edit</a></td><td class="mono">{fmt_dt(e["starts_at"])}</td>'
                     f'<td>{esc(e["venue"])}</td><td class="mono">{"on your page" if signup_of(e)["mode"] == "link" else e["going"]}</td><td class="mono">{e["reminders"]}</td></tr>')
-    own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th>When</th><th>Venue</th><th>Signed up</th><th>Reminders</th></tr></thead><tbody>'
+    own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th></th><th>When</th><th>Venue</th><th>Signed up</th><th>Reminders</th></tr></thead><tbody>'
            + "".join(rows) + "</tbody></table></div>") if rows else '<p class="muted">No upcoming events yet.</p>'
     posters = "" if club["role"] == "events" else (
         f'<details class="card poster-edit" open><summary>{"Change your" if club["poster"] else "Add your own"} club poster</summary>'
@@ -1706,7 +1708,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
                 f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/photos" enctype="multipart/form-data">'
                 + (f'<div class="ph-edit">{thumbs}</div>' if have else "")
                 + '<label class="field"><span>Add photos (up to 8 at a time)</span><input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple data-shrink></label>'
-                '<button class="btn" type="submit">Save photos</button></form></details>')
+                f'<button class="btn" type="submit">Save photos</button></form><p class="mem-note"><a href="{base_url(token)}/event/{e["id"]}/edit">Edit the details</a></p></details>')
     past_photos = "".join(photo_form(e) for e in past) or '<p class="muted">Your events appear here once they have started.</p>'
     solo = club["role"] == "events"
     joining = "" if solo else f"""<section class="section" id="applications">
@@ -2263,6 +2265,90 @@ def handle_event(con, token, form, files=None):
     return page_manage(con, token, notice='<p class="notice ok">Event published.</p>' + note)
 
 
+def own_event(con, token, eid):
+    """(club, event) when this event belongs to whoever holds the token, else (None, None)."""
+    club = club_by_token(con, token)
+    ev = con.execute("select * from events where id=? and club_id=?", (eid, club["id"])).fetchone() if club else None
+    return (club, ev) if ev else (None, None)
+
+
+def page_edit_event(con, token, eid, error="", draft=None, clashes=None):
+    club, ev = own_event(con, token, eid)
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found"))
+    d = draft if draft is not None else {**dict(ev), "ends_at": "" if ev["ends_at"] == ev["starts_at"] else ev["ends_at"]}
+    v = lambda k: esc(d.get(k) or "")
+    base = base_url(token)
+    going = rsvp_count(con, eid)
+    confirm = (clash_html(clashes) + '<label class="check"><input type="checkbox" name="confirm_clash" value="1"> '
+               "I have seen the clash and still want to save</label>") if clashes else ""
+    body = f"""
+<p class="crumb"><a href="{base}#events">Dashboard</a> / Edit event</p>
+<h1>Edit: {esc(ev['title'])}</h1>
+<section class="section">
+  {error}
+  <form class="form card" method="post" action="{base}/event/{eid}/edit" enctype="multipart/form-data" data-clash-check data-event="{eid}">
+    <div class="grid two">
+      <label class="field"><span>Title</span><input name="title" required maxlength="120" value="{v('title')}"></label>
+      {picks("Kind", "kind", KINDS, d.get("kind") or "")}
+      <label class="field"><span>Starts</span><input name="starts_at" type="datetime-local" required value="{v('starts_at')}"></label>
+      <label class="field"><span>Ends</span><input name="ends_at" type="datetime-local" value="{v('ends_at')}"></label>
+      <label class="field"><span>Venue</span><input name="venue" maxlength="120" value="{v('venue')}"></label>
+      <label class="field"><span>Capacity (0 = unlimited)</span><input name="capacity" type="number" min="0" value="{esc(d.get('capacity') or 0)}"></label>
+    </div>
+    <div class="clash-live" aria-live="polite"></div>
+    {confirm}
+    <label class="field"><span>Description</span><textarea name="description" rows="8" maxlength="1500">{v('description')}</textarea></label>
+    <label class="field"><span>{"Replace the cover photo" if ev["cover"] else "Cover photo"} (optional, landscape works best)</span><input name="cover" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>
+    {f'<p class="muted small">{going} {"person has" if going == 1 else "people have"} signed up. If you change the time or place, tell them: their emails are on the <a href="{base}/people">People page</a>.</p>' if going else ''}
+    <button class="btn" type="submit">Save changes</button>
+  </form>
+  <p class="muted small">The poster and the sign-up questions are changed on the <a href="{base}#posters">dashboard</a>. <a href="/e/{eid}">See the event page</a></p>
+</section>"""
+    return 200, layout("Edit event", body)
+
+
+def handle_edit_event(con, token, eid, form, files=None):
+    club, ev = own_event(con, token, eid)
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found"))
+    no = lambda msg, status=400, **k: (status, page_edit_event(con, token, eid, f'<p class="notice err">Not saved yet. {msg}</p>', form, **k)[1])
+    title, starts = clean(form.get("title", ""), 120), clean(form.get("starts_at", ""), 20)
+    ends = clean(form.get("ends_at", ""), 20) or starts
+    venue, seats = clean(form.get("venue", ""), 120), to_int(form.get("capacity"))
+    if not title or not starts:
+        return no("A title and start time are required.")
+    if not parse_dt(starts) or not parse_dt(ends):
+        return no("That date and time could not be read.")
+    if parse_dt(ends) < parse_dt(starts):
+        return no("The event ends before it starts.")
+    nowdt = datetime.now().strftime("%Y-%m-%dT%H:%M")
+    if starts != ev["starts_at"] and starts < nowdt <= ev["starts_at"]:
+        return no("That start time has already passed.")
+    going = rsvp_count(con, eid)
+    if seats and seats < going and seats != ev["capacity"]:
+        return no(f"{going} people have already signed up, so the capacity cannot be lower than that.")
+    moved = (starts, ends) != (ev["starts_at"], ev["ends_at"] or ev["starts_at"])
+    if (moved or venue != ev["venue"]) and not form.get("confirm_clash"):
+        clashes = find_clashes(con, starts, ends, venue, exclude_id=eid, include_club=club["id"])
+        if clashes:
+            hard = any(c["same_venue"] for c in clashes)
+            return no("The venue is already booked at that time." if hard else "Other events run at the same time.", 409, clashes=clashes)
+    cover = save_upload(files or {})
+    con.execute("update events set title=?,kind=?,starts_at=?,ends_at=?,venue=?,capacity=?,description=?,cover=? where id=?",
+                (title, form.get("kind") if form.get("kind") in KINDS else ev["kind"], starts, ends, venue, seats,
+                 clean(form.get("description", ""), 1500), cover or ev["cover"], eid))
+    if starts != ev["starts_at"]:                    # a new time means the reminders are due again
+        con.execute("update reminders set sent_day=0, sent_hour=0 where event_id=?", (eid,))
+    con.commit()
+    if cover:
+        drop_upload(ev["cover"])
+    note = '<p class="notice ok">Changes saved.</p>'
+    if (files or {}).get("cover") and files["cover"][2] and not cover:
+        note += '<p class="notice err">The photo could not be used. JPG, PNG or WebP under 5 MB.</p>'
+    return page_edit_event(con, token, eid, note)
+
+
 def handle_apply(con, slug, form):
     club = club_by_slug(con, slug)
     if not club:
@@ -2713,6 +2799,12 @@ class App(BaseHTTPRequestHandler):
                     if not club:
                         return self.redirect("/login")
                     return self.send(*(page_people(con, club["id"]) if path.endswith("people") else page_manage(con, club["id"])))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/edit", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*page_edit_event(con, m.group(1) or club["id"], int(m.group(2))))
                 if path == "/admin":
                     return self.send(*page_admin(con))
                 if path == "/calendar.ics":
@@ -2720,7 +2812,7 @@ class App(BaseHTTPRequestHandler):
                 if path == "/api/clashes":
                     g = lambda k: (query.get(k, [""])[0] or "").strip()
                     club = club_by_token(con, g("token")) if g("token") else session_club(con)
-                    data = find_clashes(con, g("starts")[:20], g("ends")[:20], g("venue")[:120],
+                    data = find_clashes(con, g("starts")[:20], g("ends")[:20], g("venue")[:120], exclude_id=to_int(g("event")),
                                         include_club=club["id"] if club else None)
                     return self.send(200, json.dumps({"clashes": data}), "application/json")
                 m = re.fullmatch(r"/e/(\d+)\.ics", path)
@@ -2852,6 +2944,12 @@ class App(BaseHTTPRequestHandler):
                     if not m.group(1) and not club:
                         return self.redirect("/login")
                     return self.send(*handle_event_poster(con, m.group(1) or club["id"], int(m.group(2)), form, files))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/edit", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*handle_edit_event(con, m.group(1) or club["id"], int(m.group(2)), form, files))
                 m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/photos", path)
                 if m:
                     club = None if m.group(1) else session_club(con)

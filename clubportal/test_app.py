@@ -128,6 +128,45 @@ class Calendar(unittest.TestCase):
         self.assertIn(f'href="/e/{eid}"', Browser().go("/calendar").text)
 
 
+class Editing(unittest.TestCase):
+    def test_edit(self):
+        b = club("Edit Club")
+        eid = event(b, "Typo Nite", capacity="5", venue="Room 1", description="Old words")
+        at = one("select starts_at from events where id=?", eid)[0]
+        url = f"/club/event/{eid}/edit"
+        self.assertIn("Old words", b.go(url).text)
+        for i in range(2):
+            Browser().go(f"/e/{eid}/rsvp", {"campus_code": "ROSE-1", "name": "N", "email": f"e{i}@x.edu"})
+        app_con = app.connect()
+        app_con.execute("insert or ignore into reminders(event_id,email,token,created_at) values(?,'z@x.edu','tz','x')", (eid,))
+        app_con.execute("update reminders set sent_day=1 where event_id=?", (eid,))
+        app_con.commit(), app_con.close()
+        good = {"title": "Typo Night", "kind": "talk", "starts_at": at[:11] + "03:15", "venue": "Room 2", "capacity": "9", "description": "New words"}
+        for wrong in ({"title": ""}, {"starts_at": "soon"}, {"starts_at": "2020-01-01T10:00"}, {"ends_at": "2020-01-01T10:00"}, {"capacity": "1"}):
+            self.assertEqual(b.go(url, {**good, **wrong}).status, 400, wrong)
+        self.assertEqual(one("select title from events where id=?", eid)[0], "Typo Nite")
+        self.assertIn("Changes saved", b.go(url, good).text)
+        self.assertEqual(tuple(one("select title,starts_at,venue,capacity,description from events where id=?", eid)),
+                         ("Typo Night", at[:11] + "03:15", "Room 2", 9, "New words"))
+        self.assertEqual(one("select max(sent_day) from reminders where event_id=?", eid)[0], 0)
+        self.assertEqual(one("select count(*) from rsvps where event_id=?", eid)[0], 2)
+
+    def test_clash_and_strangers(self):
+        b = club("Clash Club")
+        a, c = event(b, "First Thing", venue="Hall"), event(b, "Second Thing", venue="Hall")
+        at = one("select starts_at from events where id=?", a)[0]
+        move = {"title": "Second Thing", "starts_at": at, "venue": "Hall"}
+        self.assertEqual(b.go(f"/club/event/{c}/edit", move).status, 409)
+        self.assertEqual(b.go(f"/club/event/{c}/edit", {**move, "confirm_clash": "1"}).status, 200)
+        self.assertIn("Edit this event", b.go(f"/e/{a}").text)
+        other = club("Nosy Club")
+        self.assertNotIn("Edit this event", other.go(f"/e/{a}").text)
+        self.assertEqual(other.go(f"/club/event/{a}/edit").status, 404)
+        self.assertEqual(other.go(f"/club/event/{a}/edit", {"title": "Hacked", "starts_at": at}).status, 404)
+        Browser().go(f"/club/event/{a}/edit", {"title": "Hacked", "starts_at": at})
+        self.assertEqual(one("select title from events where id=?", a)[0], "First Thing")
+
+
 class SignUps(unittest.TestCase):
     def test_questions(self):
         b = club("Asks Club")

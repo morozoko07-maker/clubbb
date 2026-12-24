@@ -86,7 +86,7 @@
     function when(iso) { var d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); }
     function check() {
       var st = form.elements.starts_at.value; if (!st) { box.innerHTML = ""; return; }
-      var q = new URLSearchParams({ starts: st, ends: form.elements.ends_at.value, venue: form.elements.venue.value, token: token });
+      var q = new URLSearchParams({ starts: st, ends: form.elements.ends_at.value, venue: form.elements.venue.value, token: token, event: form.dataset.event || "" });
       fetch("/api/clashes?" + q).then(function (r) { return r.json(); }).then(function (d) {
         var c = d.clashes || [];
         if (!c.length) { box.innerHTML = '<p class="clash-ok mono">No clashes at that time.</p>'; return; }
