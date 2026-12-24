@@ -138,14 +138,17 @@ class Dashboard(unittest.TestCase):
     def test_parts(self):
         b = club("Parts Club")
         here = lambda page: re.search(r'aria-current=page>([^<]+)</a>', page.text[page.text.index('class="dash-nav"'):])[1]
-        for tab, name in (("", "Home"), ("events", "Events"), ("new", "Add event"), ("page", "Page"), ("apply", "Applications"), ("photos", "Photos"), ("login", "Password"), ("<x>", "Home")):
+        for tab, name in (("", "Page"), ("events", "Events"), ("new", "Add event"), ("page", "Page"), ("apply", "Applications"), ("photos", "Photos"), ("login", "Password"), ("<x>", "Page")):
             self.assertEqual(here(b.go("/club?tab=" + tab)), name)
         self.assertEqual(here(b.go("/club/people")), "People")
         bad = b.go("/club/event", {"title": "Backwards", "starts_at": "2031-01-02T10:00", "ends_at": "2031-01-02T09:00"})
         self.assertEqual(here(bad), "Add event")
         self.assertIn('value="Backwards"', bad.text)
-        self.assertEqual(here(b.go("/club/event", {"title": "Forwards", "starts_at": "2031-01-02T10:00"})), "Events")
+        self.assertEqual(here(b.go("/club/event", {"title": "Forwards", "starts_at": "2031-01-02T10:00", "go_next": "1"})), "Events")
         self.assertEqual(here(b.go("/club/profile", {"name": "Parts Club", "email": "p@x.edu"})), "Page")
+        self.assertEqual(here(b.go("/club/profile", {"name": "Parts Club", "email": "p@x.edu", "go_next": "1"})), "Applications")
+        self.assertEqual(here(b.go("/club/signup", {"su_mode": "link", "su_link": "", "go_next": "1"})), "Applications")     # wrong: stay
+        self.assertEqual(here(b.go("/club/signup", {"su_mode": "site", "go_next": "1"})), "Add event")
 
 
 class Calendar(unittest.TestCase):

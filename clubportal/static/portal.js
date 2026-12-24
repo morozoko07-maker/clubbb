@@ -78,6 +78,40 @@
   onScroll();
 
 
+  // ------------------------------------------- dashboard: keep what is typed, so you can jump between parts and come back
+  // (runs before the other form code, which reads the fields as it starts)
+  (function () {
+    var pre = "clubbb-keep-";
+    function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    function put(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
+    function read(f) {
+      return JSON.stringify([].filter.call(f.elements, function (e) { return e.name && !/^(file|password|submit|button|hidden)$/.test(e.type); }).map(function (e) {
+        return [e.name, e.value, /^(radio|checkbox)$/.test(e.type) ? e.checked : null]; }));
+    }
+    var sent = get(pre + "sent"), wrong = document.querySelector(".dash .notice.err");
+    if (sent) { put(pre + "sent", null); if (!wrong) put(sent, null); }       // it was saved on the site
+    document.querySelectorAll("form[data-keep]").forEach(function (f) {
+      var key = pre + f.getAttribute("data-keep"), was = read(f), kept = !wrong && get(key);
+      if (kept && kept !== was) {
+        JSON.parse(kept).forEach(function (x) {
+          [].forEach.call(f.elements, function (e) { if (e.name === x[0]) { if (x[2] === null) { if (e.type !== "file") e.value = x[1]; } else if (e.value === x[1]) e.checked = x[2]; } });
+        });
+        f.querySelectorAll(".su-q[data-empty]").forEach(function (q) { var i = q.querySelector("input"); if (i && i.value) q.removeAttribute("data-empty"); });
+        var p = document.createElement("p"); p.className = "kept"; p.setAttribute("role", "status");
+        p.innerHTML = 'We kept what you typed. It is not saved yet. <button type="button">Undo it</button>';
+        p.querySelector("button").addEventListener("click", function () { put(key, null); location.replace(location.pathname + location.search); });
+        f.insertBefore(p, f.firstChild);
+      }
+      function note() { var now = read(f); put(key, now === was ? null : now); }
+      f.addEventListener("input", note); f.addEventListener("change", note);
+      f.addEventListener("click", function (e) { if (e.target.closest("button[type=button]")) setTimeout(note, 0); });
+      f.addEventListener("submit", function () { put(pre + "sent", key); });
+    });
+    document.querySelectorAll("form[data-forget]").forEach(function (f) {
+      f.addEventListener("submit", function () { try { Object.keys(localStorage).forEach(function (k) { if (k.indexOf(pre) === 0) localStorage.removeItem(k); }); } catch (e) {} });
+    });
+  })();
+
   // ------------------------------------------------- clash check while typing
   document.querySelectorAll("form[data-clash-check]").forEach(function (form) {
     var box = form.querySelector(".clash-live"), t = null;
