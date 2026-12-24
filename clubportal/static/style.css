@@ -1309,9 +1309,6 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
 @media (prefers-reduced-motion: reduce) { .cal-sheet { animation: none; } }
 .cal-sheet p, .cal-busy summary .n { word-spacing: .22em; }
 .reg-as { width: min(1120px, calc(100% - 2 * clamp(18px, 4vw, 48px))); margin: 0 auto 7vh; } #form { scroll-margin-top: 80px; }
-/* your own club, on Club registrations, when logged in */
-.own-club { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 26px 0 30px; padding: 18px 20px; background: var(--ink); color: var(--bg); }
-.own-club p { flex: 1 1 260px; margin: 0; } .own-club span { display: block; font: 400 18px/1.2 var(--script); } .own-club b { font: 800 clamp(20px, 2.6vw, 32px)/1.1 var(--headline); letter-spacing: -.02em; word-spacing: .15em; text-transform: uppercase; overflow-wrap: anywhere; }
-.own-club form { margin: 0; } .own-club .btn { min-height: 48px; }
-[data-mode="light"] .own-club .btn-ghost:not(:hover, :focus-visible) { color: var(--bg) !important; border-color: var(--bg) !important; }
-@media (max-width: 760px) { .own-club p { flex-basis: 100%; } }
+/* the dashboard as a page of its own, with its name in the menu */
+.dash-top { padding-top: 0 !important; margin-top: 0 !important; }
+.menu-list.has-own { gap: clamp(3px, .9vh, 12px); } .menu-list.has-own .m-label { font-size: clamp(30px, min(6.6vw, 8.8vh), 84px); }

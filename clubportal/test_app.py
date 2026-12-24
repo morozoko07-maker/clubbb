@@ -127,10 +127,11 @@ class OwnClub(unittest.TestCase):
     def test_dashboard_link(self):
         b = club("Mine Club")
         self.assertIn('action="/login"', b.go("/login").text)          # the login page is only ever the login
-        self.assertNotIn("Mine Club", b.go("/login").text)
-        self.assertIn('class="own-club"', b.go("/registrations").text)
-        self.assertIn("Mine Club", b.go("/registrations").text)
-        self.assertNotIn('class="own-club"', Browser().go("/registrations").text)
+        for path in ("/", "/clubs", "/registrations", "/club"):
+            self.assertIn('<span class="m-label">Mine Club</span>', b.go(path).text, path)
+        self.assertNotIn('href="/club"', Browser().go("/registrations").text)
+        b.go("/logout", {})
+        self.assertNotIn('<span class="m-label">Mine Club', b.go("/").text)
 
 
 class Calendar(unittest.TestCase):

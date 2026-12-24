@@ -810,10 +810,13 @@ def initials(name: str) -> str:
 
 def layout(title: str, body: str, active: str = "", description: str = "", home: bool = False) -> str:
     cur = lambda href: " aria-current=page" if href.strip("/") == active else ""
+    menu, me = list(MENU), getattr(REQ, "me", None)
+    if me:                                            # whoever is logged in gets their own page in the menu
+        menu.insert(3, ("/club", esc(me["name"]) if len(me["name"]) <= 20 else "My club", "", "your dashboard"))
     listed = "".join(
         f'<li style="--i:{i}"><a href="{href}" data-bloom{cur(href)}><span class="m-num">0{i + 1}</span>'
         f'<span class="m-label">{label}</span><span class="m-sub">{script}</span></a></li>'
-        for i, (href, label, word, script) in enumerate(MENU)
+        for i, (href, label, word, script) in enumerate(menu)
     )
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="neon" data-mode="dark">
@@ -836,7 +839,7 @@ def layout(title: str, body: str, active: str = "", description: str = "", home:
   <a class="brand" href="/" data-bloom>Clubbb</a>
 </header>
 <nav id="menu" class="menu" aria-hidden="true" inert>
-  <ol class="menu-list">{listed}</ol>
+  <ol class="menu-list{' has-own' if me else ''}">{listed}</ol>
   <div class="menu-foot">
     <div class="themes modes" role="group" aria-label="Light or dark"><button type="button" data-mode-set="light">Light</button><button type="button" data-mode-set="dark">Dark</button></div>
   </div>
@@ -1602,15 +1605,6 @@ def rec_block(con, c, n: int) -> str:
 </article>"""
 
 
-def own_club(con) -> str:
-    """For someone who is logged in: the way to their own dashboard."""
-    me = session_club(con)
-    if not me:
-        return ""
-    return (f'<div class="own-club"><p><span>You run</span><b>{esc(me["name"])}</b></p><a class="btn btn-ghost" href="/club">Open dashboard</a>'
-            '<form method="post" action="/logout"><button class="btn btn-ghost" type="submit">Log out</button></form></div>')
-
-
 def page_registrations(con, query):
     clubs = approved_clubs(con)
     cat = (query.get("cat") or [""])[0]
@@ -1629,7 +1623,6 @@ def page_registrations(con, query):
 <section class="rec-intro" data-reveal data-branch data-label="Open">
   <p class="rec-count"><strong>{len(open_)}</strong> club{'s' if len(open_) != 1 else ''} taking new members{' in ' + esc(cat) if cat else ''}.</p>
   <p class="muted">What each one is looking for, what you get, and what they have done before. Apply on the club page; the club reads every application.</p>
-  {own_club(con)}
   <nav class="chips" aria-label="Filter by category">{chips}</nav>
 </section>
 <div class="rec-list">{blocks or '<p class="after mono">No club is taking members right now. Check back soon.</p>'}</div>
@@ -1909,9 +1902,8 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
                    'I have seen the clash and still want to publish</label>'
                    '<p class="muted small">Choose the cover and poster again if you picked them.</p>')
     body = f"""
-<section class="hero compact">
-  <p class="eyebrow">Dashboard</p>
-  <h1>{esc(club['name'])}</h1>
+{page_hero(club['name'], "Dashboard", "your events" if solo else "your club")}
+<section class="hero compact dash-top">
   <p class="lede">{f"Add events, then add photos once they are over. {evs} events so far." if solo else f"Edit the page, add events, and read applications. {evs} events · {apps} applications."}</p>
   {status}{"" if "Poster" in notice else notice}{"" if d.get("_event") or d.get("_club") else error}
 </section>
@@ -2001,7 +1993,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
   <div class="section-head"><h2>People</h2><a class="mono" href="{base_url(token)}/people">{"Who signed up" if solo else "Applications and sign-ups"} →</a></div>
 </section>
 """
-    return 200, layout("Dashboard", body)
+    return 200, layout(club["name"], body, "club")
 
 
 def answer_table(rows: list) -> tuple:
@@ -2075,7 +2067,7 @@ def page_people(con, token):
 <h1>{esc(club['name'])}: people</h1>
 {blocks or '<p class="muted">Add an event and the people who sign up will be listed here.</p>'}
 """
-    return 200, layout("People", body)
+    return 200, layout("People", body, "club")
 
 
 def page_admin_login(error=""):
@@ -2503,7 +2495,7 @@ def page_edit_event(con, token, eid, error="", draft=None, clashes=None):
   {event_tools(token, ev, edit=False)}
 </section>
 {stop}"""
-    return 200, layout("Edit event", body)
+    return 200, layout("Edit event", body, "club")
 
 
 def handle_edit_event(con, token, eid, form, files=None):
@@ -2604,7 +2596,7 @@ def page_door(con, token, eid):
   {f'<h2>Waiting list <span class="count">{len(queue)}</span></h2><p class="muted small">Let in gives them a seat even when the event is full.</p><ol class="door-names">{"".join(map(person, queue))}</ol>' if queue else ''}
 </section>
 {remove}"""
-    return 200, layout("Door list", body)
+    return 200, layout("Door list", body, "club")
 
 
 def handle_person(con, token, eid, pid, does, form):
@@ -3029,7 +3021,7 @@ class App(BaseHTTPRequestHandler):
         except Exception:
             pass
         REQ.out = []
-        REQ.student_now = False
+        REQ.student_now, REQ.me = False, None
         REQ.ip, REQ.https = self.client_address[0], False
         if TRUST_PROXY:                                   # the last address is the one our own proxy saw
             REQ.ip = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:60] or REQ.ip
@@ -3081,6 +3073,7 @@ class App(BaseHTTPRequestHandler):
                         ext = target.suffix.lower()
                         return self.send(200, target.read_bytes(), {".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp"}.get(ext, "application/octet-stream"))
                     return self.send(404, "not found", "text/plain")
+                REQ.me = session_club(con)
                 if path == "/healthz":                    # for uptime checks: the site answers and the database opens
                     con.execute("select count(*) from clubs").fetchone()
                     return self.send(200, "ok", "text/plain")
@@ -3205,6 +3198,7 @@ class App(BaseHTTPRequestHandler):
                     self.skip_body(int(length))
                     return self.send(429, layout("Slow down", page_hero("Slow down") + '<p class="after mono">Too many forms from here. Wait a few minutes.</p>'))
                 count_try("post")
+                REQ.me = session_club(con)
                 form, files = read_form(self)
                 if path == "/register":
                     status, body = handle_register(con, form, files)
