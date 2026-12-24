@@ -1195,11 +1195,17 @@ def photo_strip(photos: list, title: str, show: int = 12) -> str:
 
 
 
+def tape(href: str, words: str, aside: str, extra: str = "") -> str:
+    """A link printed along a strip of tape. The words repeat to fill it; screen readers get them once."""
+    run = f"<b>{words}</b><i></i><span>{aside}</span><i></i>" * 6
+    return f'<a class="tape" href="{href}" aria-label="{words}"{extra}><span class="tape-run" aria-hidden="true">{run}</span></a>'
+
+
 def page_events(con, query):
     events = upcoming_events(con, 60)
     body = (hero("Events", "", 0.4, script="what is on")
             + spiral([event_card3d(e) for e in events], "Events", "No upcoming events.")
-            + '<p class="after mono" data-reveal><a href="/organise" data-bloom>Post your own event →</a> <a href="/calendar.ics">Subscribe to the calendar (.ics)</a></p>')
+            + '<nav class="tapes" aria-label="Events">' + tape("/calendar.ics", "Get the calendar", "Every event in your phone") + tape("/organise", "Post your own event", "No club needed", " data-bloom") + "</nav>")
     past = past_events(con)
     if past:
         body += f"""<section class="past" id="past"><div class="moments-head" data-reveal><h2>{glitch("Past", "g2")}<span class="sr-only">Past events</span></h2><p>What already happened, newest first</p></div>

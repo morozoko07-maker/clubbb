@@ -1174,3 +1174,44 @@ main > form { margin-bottom: 60px; }
 :is(.gt, .moments-head, .jb-word) .gl.g2 i { text-shadow: -.016em 0 0 var(--n2), .019em 0 0 var(--n1) !important; }
 .gt-echo { opacity: .55; } .gt-echo.e2 { display: none; }
 .join-big > summary:hover .gl.g2, .jb-out:hover .gl.g2 { --cut: .25 !important; }
+
+/* ------------------------------------------------------------ small print, after "Five Posters Free to Edit":
+   wide little capitals, a foil sticker, and strips of printed tape */
+:root { --foil: linear-gradient(115deg, #ff9be0, #b9a2ff 20%, #8fd8ff 38%, #a8ffd0 54%, #fff3a0 70%, #ffb3a0 85%, #ff9be0); --small: 700 11px/1.3 var(--headline); }
+.neon-corner, .cue, .kicker, .door-go, .btn-ghost, .chip, .eyebrow, .rec-foot a.mono, .section-head a.mono { font: var(--small) !important; letter-spacing: .01em !important; text-transform: uppercase; }
+.neon-corner::before, .kicker::before, .eyebrow::before { content: ""; display: inline-block; width: 1em; height: 1em; margin-right: .6em; vertical-align: -.1em; background: var(--foil); -webkit-mask: var(--spark) center / contain no-repeat; mask: var(--spark) center / contain no-repeat; }
+:root { --spark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath d='M20 0C21 13 27 19 40 20 27 21 21 27 20 40 19 27 13 21 0 20 13 19 19 13 20 0Z'/%3E%3C/svg%3E"); }
+[data-mode="light"] :is(.neon-corner, .kicker, .eyebrow)::before { background: var(--n1); }
+/* pause: the foil sticker */
+.neon-play, [data-theme="neon"][data-mode="light"] .neon-play { width: 72px; height: 72px; min-height: 0; padding: 0; bottom: 22px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; border: 0; border-radius: 9px;
+  background: var(--foil) 0 0 / 220% 220%; box-shadow: inset 0 0 0 1px rgba(255,255,255,.65), inset 0 0 0 4px rgba(255,255,255,.18); backdrop-filter: none; color: #0b0b0c; font: 800 10px/1 var(--headline) !important; letter-spacing: 0 !important; transform: translateX(-50%) rotate(-9deg); transition: transform .35s cubic-bezier(.2,.8,.2,1), background-position .7s; }
+.neon-play::before { content: ""; width: 14px; height: 15px; background: linear-gradient(90deg, #0b0b0c 36%, transparent 36% 64%, #0b0b0c 64%); }
+.neon-play[aria-pressed="true"]::before { background: #0b0b0c; clip-path: polygon(8% 0, 100% 50%, 8% 100%); }
+.neon-play:hover, .neon-play:focus-visible, [data-theme="neon"][data-mode="light"] .neon-play:is(:hover, :focus-visible) { color: #0b0b0c; background-position: 100% 100%; transform: translateX(-50%) rotate(3deg) scale(1.06); }
+.neon-play:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+/* two links on tape */
+.tapes { position: relative; z-index: 2; height: clamp(230px, 24vw, 340px); margin: 3vh 0 12vh; overflow-x: clip; }
+.tape { position: absolute; left: -6vw; width: 112vw; top: 50%; height: clamp(50px, 4.6vw, 66px); margin-top: calc(clamp(50px, 4.6vw, 66px) / -2); display: flex; align-items: center; justify-content: center; overflow: hidden; color: #fff; text-decoration: none; background: linear-gradient(90deg, #ff3ea5, #7a3dff 45%, #1f6bff 80%, #12224f); transition: filter .25s; }
+.tape:first-child { background: linear-gradient(90deg, #12224f, #2f4bff 35%, #5a2bd8 65%, #1b1440); transform: rotate(5.5deg); }
+.tape:last-child { transform: rotate(-4.5deg); }
+.tape-run { display: flex; align-items: center; flex: none; gap: clamp(16px, 1.8vw, 28px); white-space: nowrap; transition: transform .6s cubic-bezier(.2,.8,.2,1); }
+.tape b { font: 800 clamp(16px, 1.7vw, 25px)/1 var(--headline); letter-spacing: -.01em; text-transform: uppercase; }
+.tape span span { font: 400 clamp(18px, 1.8vw, 26px)/1 var(--script); }
+.tape i { flex: none; width: 13px; height: 13px; background: #fff; -webkit-mask: var(--spark) center / contain no-repeat; mask: var(--spark) center / contain no-repeat; }
+.tape:hover, .tape:focus-visible { filter: brightness(1.2); z-index: 1; } .tape:hover .tape-run { transform: translateX(-28px); }
+.tape:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+/* the other little buttons: a foil edge, foil all over when chosen or pointed at */
+.btn-ghost, .chip { position: relative; border: 1px solid transparent !important; border-radius: 0; background: linear-gradient(var(--bg), var(--bg)) padding-box, var(--foil) border-box !important; color: var(--ink) !important; }
+.btn-ghost:is(:hover, :focus-visible), .chip:hover, .chip.is-on { background: var(--foil) border-box !important; color: #0b0b0c !important; }
+[data-mode="light"] :is(.btn-ghost, .chip):not(:hover, :focus-visible, .is-on) { border-color: var(--ink) !important; background: none !important; }
+.rec-foot a.mono { color: inherit; text-underline-offset: 6px; }
+@media (max-width: 760px) {
+  .neon-corner, .cue, .kicker, .door-go, .eyebrow { font-size: 11px !important; } .btn-ghost, .chip, .rec-foot a.mono, .section-head a.mono { font-size: 12px !important; }
+  .neon-play, [data-theme="neon"][data-mode="light"] .neon-play { width: 68px; height: 68px; min-height: 0; padding: 0; font-size: 10px !important; }
+  .tapes { height: 210px; } .tape:first-child { transform: rotate(11deg); } .tape:last-child { transform: rotate(-9deg); } .tape { left: -14vw; width: 128vw; }
+}
+@media (prefers-reduced-motion: reduce) { .tape-run, .neon-play { transition: none; } }
+/* each tape starts with its words in full; they cross further right */
+.tape { justify-content: flex-start; padding-left: 10vw; } .tape:first-child { top: calc(50% - 38px); } .tape:last-child { top: calc(50% + 38px); }
+main .neon-stage .neon-play.mono { font: 800 10px/1 var(--headline) !important; letter-spacing: 0 !important; }
+@media (max-width: 760px) { .tape { padding-left: 19vw; } .tape:first-child { top: calc(50% - 34px); transform: rotate(9deg); } .tape:last-child { top: calc(50% + 34px); transform: rotate(-8deg); } .tape b { font-size: 15px; } }
