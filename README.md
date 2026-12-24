@@ -65,6 +65,17 @@ Two kinds of access, both free, with no outside services:
   plus up to 8 questions of their own (short, long, pick one, pick any, yes or no).
 - Answers are listed on the club's **People** page and download as a spreadsheet. Only that club sees them.
 
+**After an event is posted**
+- **Edit** any detail. A new time or venue shows on the event page as New time / New place.
+- **Cancel** it (and undo that). The event stays up with Cancelled across it and sign-up closes.
+- **Waiting list**: when an event is full, students can queue. A freed seat goes to whoever waited longest.
+  Everyone gets a private seat page where they can give their seat up.
+- **Copy** an event to the next week, with its questions and pictures.
+- **Door list**: tick people off as they arrive, from several phones at once. It shows in the spreadsheet too.
+- With `SMTP_HOST` set, people are emailed when their seat is saved, when they get one from the waiting
+  list, and when an event changes or is cancelled. Without it, the club has to tell them.
+- **Calendar** (`/calendar`): every event by month.
+
 **Events-only logins, posters and photos**
 - Someone without a club can get a login just for posting events at `/organise`.
 - Clubs can upload their own posters, add photos to past events, and add memories to their page.

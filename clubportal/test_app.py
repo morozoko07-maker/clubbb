@@ -167,6 +167,137 @@ class Editing(unittest.TestCase):
         self.assertEqual(one("select title from events where id=?", a)[0], "First Thing")
 
 
+def seat(eid, n):
+    """Someone saves a seat: (their browser, what they saw, their private link)."""
+    s = Browser().go(f"/e/{eid}/rsvp", {"campus_code": "ROSE-1", "name": f"Person {n}", "email": f"p{n}@x.edu"})
+    row = one("select token, waiting from rsvps where event_id=? and email=?", eid, f"p{n}@x.edu")
+    return s, row["token"], row["waiting"]
+
+
+def mails():
+    con = app.connect()
+    out = [tuple(r) for r in con.execute("select email, subject, body from outbox order by id")]
+    con.execute("delete from outbox")
+    con.commit(), con.close()
+    return out
+
+
+class Running(unittest.TestCase):
+    """What happens to an event after it is posted."""
+    def setUp(self):
+        app.EMAIL_ON = True
+        mails()
+
+    def tearDown(self):
+        app.EMAIL_ON = False
+
+    def test_waiting_list(self):
+        b = club("Queue Club")
+        eid = event(b, "Queue Night", capacity="1")
+        got = [seat(eid, n) for n in (1, 2, 3, 4)]
+        self.assertEqual([g[2] for g in got], [0, 1, 1, 1])
+        self.assertIn("number 2 on the waiting list", got[2][0].text)
+        self.assertIn("Join the waiting list", Browser().go(f"/e/{eid}").text)
+        self.assertIn("Number 1 on the waiting list", Browser().go("/seat/" + got[1][1]).text)
+        mails()
+        Browser().go(f"/seat/{got[0][1]}/leave", {})
+        self.assertIn("You have a seat", Browser().go("/seat/" + got[1][1]).text)
+        self.assertEqual([(m[0], m[1]) for m in mails()], [("p2@x.edu", "You have a seat: Queue Night")])
+        self.assertEqual(Browser().go("/seat/" + got[0][1]).status, 404)
+        at = one("select starts_at from events where id=?", eid)[0]
+        self.assertIn("1 from the waiting list got a seat", b.go(f"/club/event/{eid}/edit", {"title": "Queue Night", "starts_at": at, "capacity": "2"}).text)
+        self.assertEqual(one("select count(*) from rsvps where event_id=? and waiting=0", eid)[0], 2)
+        for bad in ("/seat/", "/seat/x", "/seat/%27"):
+            self.assertEqual(Browser().go(bad).status, 404, bad)
+
+    def test_cancel_and_restore(self):
+        b = club("Off Club")
+        eid = event(b, "Rainy Night", venue="Roof")
+        seat(eid, 1)
+        mails()
+        b.go(f"/club/event/{eid}/cancel", {"cancel_note": "Too wet <b>"})
+        told = mails()
+        self.assertEqual([m[:2] for m in told], [("p1@x.edu", "Cancelled: Rainy Night")])
+        page = Browser().go(f"/e/{eid}").text
+        self.assertIn("Too wet &lt;b&gt;", page)
+        self.assertNotIn('id="seat"', page)
+        self.assertEqual(Browser().go(f"/e/{eid}/rsvp", {"campus_code": "ROSE-1", "name": "L", "email": "late@x.edu"}).status, 400)
+        self.assertIn("STATUS:CANCELLED", Browser().go(f"/e/{eid}.ics").text)
+        self.assertNotIn("Rainy Night", Browser().go("/").text)
+        self.assertIn("Rainy Night", Browser().go("/events").text)
+        self.assertTrue(json.loads(Browser().go(f"/api/events?ids={eid},x,999999").text)[str(eid)]["off"])
+        b.go(f"/club/event/{eid}/restore", {})
+        self.assertEqual([m[1] for m in mails()], ["Back on: Rainy Night"])
+        self.assertIn('id="seat"', Browser().go(f"/e/{eid}").text)
+
+    def test_change_is_told(self):
+        b = club("Move Club")
+        eid = event(b, "Moving Night", venue="Room 1")
+        seat(eid, 1)
+        mails()
+        at = one("select starts_at from events where id=?", eid)[0]
+        form = {"title": "Moving Night", "starts_at": at, "venue": "Room 9"}
+        b.go(f"/club/event/{eid}/edit", {**form, "description": "typo"}), mails()
+        self.assertNotIn("New place", Browser().go(f"/e/{eid}").text)
+        b.go(f"/club/event/{eid}/edit", {**form, "venue": "Room 2", "tell": "1"})
+        self.assertEqual([m[1] for m in mails()], ["New place: Moving Night"])
+        self.assertIn("New place", Browser().go(f"/e/{eid}").text)
+        b.go(f"/club/event/{eid}/edit", {**form, "venue": "Room 9", "tell": "1"})
+        self.assertNotIn("New place", Browser().go(f"/e/{eid}").text)
+
+    def test_door(self):
+        b = club("Door Club")
+        eid = event(b, "Door Night", capacity="1")
+        seat(eid, 1), seat(eid, 2)
+        a, w = [r[0] for r in (one("select id from rsvps where event_id=? and waiting=?", eid, k) for k in (0, 1))]
+        at = f"/club/event/{eid}"
+        self.assertEqual(b.go(f"{at}/person/{a}/in", {}).status, 303)
+        self.assertIn("<b>1</b> of 1 here", b.go(at + "/door").text)
+        self.assertIn("Came ", b.go(f"/club/people/{eid}.csv").text)
+        b.go(f"{at}/person/{w}/in", {}), b.go(f"{at}/person/{a}/out", {})
+        self.assertIn("<b>1</b> of 2 here", b.go(at + "/door").text)
+        other = club("Peeking Club")
+        self.assertEqual(other.go(at + "/door").status, 404)
+        for does in ("in", "remove"):
+            self.assertEqual(other.go(f"{at}/person/{a}/{does}", {"who": a}).status, 404)
+        self.assertEqual(Browser().go(at + "/door").status, 303)
+        self.assertEqual(other.go(f"{at}/cancel", {}).status, 404)
+        self.assertEqual(one("select count(*) from rsvps where event_id=?", eid)[0], 2)
+        b.go(f"{at}/person/0/remove", {"who": a})
+        self.assertEqual(one("select count(*) from rsvps where event_id=?", eid)[0], 1)
+
+    def test_copy(self):
+        b = club("Weekly Club")
+        eid = event(b, "Weekly Meet", venue="Lab", description="Same words", su_mode="site", su_q0="Bring snacks?", su_t0="text")
+        page = b.go(f"/club?copy={eid}").text
+        for bit in ("Copied from Weekly Meet", "Same words", "Bring snacks?", f'name="copy_of" value="{eid}"'):
+            self.assertIn(bit, page)
+        self.assertNotIn("Copied from", club("Copycat Club").go(f"/club?copy={eid}").text)
+        app.UPLOADS.joinpath("aa.jpg").write_bytes(b"\xff\xd8\xffx")
+        con = app.connect()
+        con.execute("update events set cover='/uploads/aa.jpg' where id=?", (eid,)), con.commit(), con.close()
+        new = event(b, "Weekly Meet 2", copy_of=str(eid))
+        cover = one("select cover from events where id=?", new)[0]
+        self.assertNotIn(cover, ("", "/uploads/aa.jpg"))
+        self.assertEqual(Browser().go(cover).status, 200)
+
+    def test_outbox(self):
+        con = app.connect()
+        app.queue_mail(con, "ok@x.edu", "Hi", "There"), app.queue_mail(con, "bad@x.edu", "Hi", "There")
+        con.commit(), con.close()
+        sent, real = [], app.send_mail
+        def fake(to, *_):
+            if to.startswith("bad"):
+                raise OSError("no")
+            sent.append(to)
+        app.send_mail = fake
+        try:
+            [app.outbox_pass() for _ in range(6)]
+        finally:
+            app.send_mail = real
+        self.assertEqual((sent, mails()), (["ok@x.edu"], []))
+
+
 class SignUps(unittest.TestCase):
     def test_questions(self):
         b = club("Asks Club")
@@ -208,7 +339,8 @@ class SignUps(unittest.TestCase):
         go = lambda i: Browser().go(f"/e/{eid}/rsvp", {"campus_code": "ROSE-1", "name": "N", "email": f"n{i}@x.edu"})
         ts = [threading.Thread(target=go, args=(i,)) for i in range(12)]
         [t.start() for t in ts], [t.join() for t in ts]
-        self.assertEqual(one("select count(*) from rsvps where event_id=?", eid)[0], 1)
+        self.assertEqual(one("select count(*) from rsvps where waiting=0 and event_id=?", eid)[0], 1)
+        self.assertEqual(one("select count(*) from rsvps where waiting=1 and event_id=?", eid)[0], 11)
 
 
 class Attacks(unittest.TestCase):

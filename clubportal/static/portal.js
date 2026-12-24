@@ -118,14 +118,19 @@
       if (!on && "Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(function () {});
     });
   });
-  (function soonToast() {
+  // the club may have moved or cancelled something since it was saved here
+  if (rems.length) fetch("/api/events?ids=" + rems.map(function (r) { return r.id; }).join(",")).then(function (r) { return r.json(); }).then(function (d) {
+    rems.forEach(function (r) { var e = d[r.id]; if (e) { r.title = e.title; r.start = e.start; r.venue = e.venue; r.off = e.off; } });
+    saveRem(rems);
+  }).catch(function () {}).then(soonToast);
+  function soonToast() {
     var now = Date.now(), soon = rems.map(function (r) { return { r: r, t: new Date(r.start).getTime() - now }; })
       .filter(function (x) { return x.t > -3600e3 && x.t < 24 * 3600e3; }).sort(function (a, b) { return a.t - b.t; });
     var seen; try { seen = JSON.parse(sessionStorage.getItem("clubbb-toasted") || "[]"); } catch (e) { seen = []; }
     soon = soon.filter(function (x) { return seen.indexOf(x.r.id) < 0; });
     if (!soon.length) return;
     var x = soon[0], mins = Math.round(x.t / 60000);
-    var label = mins <= 0 ? "Happening now" : mins < 60 ? "Starts in " + mins + " min" : "Starts in " + Math.round(mins / 60) + " h";
+    var label = x.r.off ? "Cancelled" : mins <= 0 ? "Happening now" : mins < 60 ? "Starts in " + mins + " min" : "Starts in " + Math.round(mins / 60) + " h";
     var el = document.createElement("div");
     el.className = "toast"; el.setAttribute("role", "status");
     el.innerHTML = '<span class="mono"></span><a></a><button type="button" aria-label="Dismiss">×</button>';
@@ -138,6 +143,33 @@
     if ("Notification" in window && Notification.permission === "granted" && mins <= 60) {
       try { new Notification(x.r.title, { body: label + (x.r.venue ? " · " + x.r.venue : "") }); } catch (e) {}
     }
+  }
+
+  // ------------------------------------------- door list: tick people off without reloading the page
+  (function () {
+    var door = document.getElementById("door"); if (!door) return;
+    var find = document.createElement("label"), word = "", busy = 0;
+    find.className = "field door-find"; find.innerHTML = '<span>Find a name</span><input type="search" autocomplete="off">';
+    door.parentNode.insertBefore(find, door);
+    function sift() { door.querySelectorAll("[data-find]").forEach(function (li) { li.hidden = li.getAttribute("data-find").indexOf(word) < 0; }); }
+    find.querySelector("input").addEventListener("input", function () { word = this.value.trim().toLowerCase(); sift(); });
+    function load(url, how) {
+      busy++;
+      return fetch(url, how).then(function (r) { if (!r.ok) throw 0; return r.text(); }).then(function (t) {
+        var fresh = new DOMParser().parseFromString(t, "text/html").getElementById("door"); if (!fresh) throw 0;
+        if (busy > 1) return;                        // a newer tap is on its way
+        var at = document.activeElement && document.activeElement.closest && document.activeElement.closest("#door form");
+        var key = at && at.getAttribute("action").replace(/\/(in|out)$/, "");
+        door.innerHTML = fresh.innerHTML; sift();
+        if (key) { var b = door.querySelector('form[action^="' + key + '/"] button'); if (b) b.focus({ preventScroll: true }); }
+      }).finally(function () { busy--; });
+    }
+    door.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var f = e.target; f.closest("li").classList.toggle("is-here");
+      load(f.action, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "" }).catch(function () { f.submit(); });
+    });
+    setInterval(function () { if (!document.hidden && !busy) load(location.pathname).catch(function () {}); }, 15000);
   })();
 
   // ------------------------------------------------------------ moments

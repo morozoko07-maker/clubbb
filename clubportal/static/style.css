@@ -1255,3 +1255,29 @@ main .neon-stage .neon-play.mono { font: var(--small) !important; letter-spacing
 }
 .cal-ev b, .cal-list span b { word-spacing: .22em; } .cal-head h2 { word-spacing: .08em; }
 @media (max-width: 760px) { .cal-list time b { font-size: 26px; } .cal-list a { grid-template-columns: 56px 1fr; } .cal-jump { font-size: 14px; } .cal-day.is-today time { font-size: 13px; } }
+
+/* ------------------------------------------------------------ cancelled, moved, seats, door list */
+.off { position: relative; z-index: 2; margin: 2vh 0 8vh; overflow-x: clip; }
+.off-tape { width: 112vw; margin: 5vw -6vw 6vw; padding: 16px 0; overflow: hidden; white-space: nowrap; transform: rotate(-3deg); background: #ff2f45; color: #0b0b0c; }
+.off-tape > span:last-child { display: flex; align-items: center; justify-content: center; gap: clamp(16px, 2vw, 32px); }
+.off-tape b { flex: none; font: 800 clamp(26px, 5vw, 68px)/1 var(--headline); letter-spacing: -.03em; text-transform: uppercase; }
+.off-tape i { flex: none; width: 20px; height: 20px; background: currentColor; -webkit-mask: var(--spark) center / contain no-repeat; mask: var(--spark) center / contain no-repeat; }
+.off-note { width: min(720px, calc(100% - 40px)); margin: 0 auto; font: 400 clamp(23px, 2.6vw, 34px)/1.25 var(--script); text-align: center; overflow-wrap: anywhere; }
+.moved { width: min(720px, calc(100% - 40px)); margin: 0 auto 6vh; background: var(--n4); color: #0b0b0c; }
+.moved p { display: grid; gap: 4px; margin: 0; padding: 20px 22px; } .moved p + p { border-top: 1px solid #0b0b0c; }
+.moved b { font: var(--small); text-transform: uppercase; } .moved p > span { font: 800 clamp(20px, 3vw, 32px)/1.1 var(--headline); letter-spacing: -.02em; text-transform: uppercase; overflow-wrap: anywhere; }
+.moved s { font: 400 20px/1.2 var(--script); }
+.full-up { margin: 0 0 24px; font: 400 20px/1.4 var(--script); } .full-up b { display: block; margin-bottom: 8px; font: 800 clamp(22px, 3vw, 34px)/1.05 var(--headline); letter-spacing: -.02em; text-transform: uppercase; }
+.seat-link { margin: 0; font: 400 19px/1.45 var(--script); } .seat-link a { display: block; margin-bottom: 6px; font: 800 24px/1.3 var(--headline); letter-spacing: -.02em; text-transform: uppercase; color: var(--ink); text-underline-offset: 6px; }
+.seat-state { margin: 0 0 26px; padding: 16px 20px; background: var(--ink); color: var(--bg); font: 800 clamp(19px, 3vw, 32px)/1.1 var(--headline); letter-spacing: -.02em; text-transform: uppercase; }
+.seat-page h2 a { color: var(--ink); } .seat-page p:not(.seat-state, .small, .notice) { font: 400 21px/1.45 var(--script); } .seat-page form { margin-top: 22px; }
+.cal .is-off { background: none; color: var(--ink); border: 1px dashed currentColor; } .cal .is-off b { text-decoration: line-through; }
+.ev-tools { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; } td .ev-tools { margin: 0; } td .ev-tools .btn { min-height: 38px; padding: 8px 12px; }
+.door-count { margin: 0 0 6px; font: 400 26px/1 var(--script); } .door-count b { font: 800 clamp(54px, 9vw, 104px)/.9 var(--headline); letter-spacing: -.05em; }
+.door-names { list-style: none; margin: 22px 0 40px; padding: 0; border-top: 1px solid var(--ink); }
+.door-names li { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--border-strong); } .door-names li[hidden] { display: none; }
+.door-names li > span { min-width: 0; font: 400 17px/1.3 var(--script); color: var(--muted); overflow-wrap: anywhere; } .door-names li b { display: block; font: 400 24px/1.2 var(--script); color: var(--ink); }
+.door-names .btn { min-width: 128px; min-height: 48px; justify-content: center; }
+.door-names .is-here .btn { background: #3cf2a8 !important; color: #0b0b0c !important; border-color: #3cf2a8 !important; }
+@media (max-width: 760px) { td .ev-tools { flex-direction: column; min-width: 108px; } td .ev-tools .btn { min-height: 44px; } .off-tape { width: 124vw; margin: 9vw -12vw; } }
+.door-find { display: block; width: min(880px, calc(100% - 40px)); margin: 0 auto 20px; } .door-count b { margin-right: .12em; } .door-names .btn { white-space: nowrap; }

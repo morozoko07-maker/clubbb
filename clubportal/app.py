@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS events (
   venue TEXT DEFAULT '', description TEXT DEFAULT '', link TEXT DEFAULT '',
   capacity INTEGER DEFAULT 0, cover TEXT DEFAULT '', created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outbox (
+  id INTEGER PRIMARY KEY, email TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+  tries INTEGER DEFAULT 0, created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rsvps (
   id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, name TEXT NOT NULL,
   email TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(event_id, email)
@@ -324,6 +328,15 @@ def init_db() -> None:
     for table in ("rsvps", "applications"):
         if "answers" not in [r[1] for r in con.execute(f"pragma table_info({table})")]:
             con.execute(f"ALTER TABLE {table} ADD COLUMN answers TEXT DEFAULT '[]'")
+    for col in ("cancelled", "cancel_note", "changed"):   # called off, why, and what was announced before a change
+        if col not in cols:
+            con.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT DEFAULT ''")
+    seats = [r[1] for r in con.execute("pragma table_info(rsvps)")]
+    for col, kind in (("token", "TEXT DEFAULT ''"), ("waiting", "INTEGER DEFAULT 0"), ("here", "TEXT DEFAULT ''")):
+        if col not in seats:                              # a private link, the waiting list, and the door
+            con.execute(f"ALTER TABLE rsvps ADD COLUMN {col} {kind}")
+    for row in con.execute("select id from rsvps where token=''").fetchall():
+        con.execute("update rsvps set token=? where id=?", (secrets.token_urlsafe(16), row[0]))
     for col in ("roles", "offers", "recruit_until"):      # the registrations page
         if col not in ccols:
             con.execute(f"ALTER TABLE clubs ADD COLUMN {col} TEXT DEFAULT ''")
@@ -454,7 +467,7 @@ def upcoming_events(con, limit=50, since=None):
     since = since or datetime.now().strftime("%Y-%m-%dT%H:%M")
     return con.execute(
         "select e.*, c.name as club_name, c.slug as club_slug, c.accent as club_accent, "
-        "(select count(*) from rsvps r where r.event_id=e.id) as going "
+        "(select count(*) from rsvps r where r.event_id=e.id and r.waiting=0) as going "
         "from events e join clubs c on c.id=e.club_id "
         "where e.starts_at >= ? and c.status='approved' order by e.starts_at limit ?",
         (since, limit),
@@ -504,7 +517,7 @@ def find_clashes(con, starts: str, ends: str = "", venue: str = "", exclude_id=N
     lo, hi = (a - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"), b.strftime("%Y-%m-%dT%H:%M")
     rows = con.execute(
         "select e.*, c.name as club_name, c.slug as club_slug, c.accent as club_accent from events e "
-        "join clubs c on c.id=e.club_id where (c.status='approved' or c.id=?) and e.starts_at >= ? and e.starts_at < ? "
+        "join clubs c on c.id=e.club_id where (c.status='approved' or c.id=?) and e.cancelled='' and e.starts_at >= ? and e.starts_at < ? "
         "order by e.starts_at", (include_club or -1, lo, hi)).fetchall()
     out = []
     for r in rows:
@@ -715,7 +728,46 @@ def out_button(url: str, words: str) -> str:
 
 
 def rsvp_count(con, eid):
-    return con.execute("select count(*) from rsvps where event_id=?", (eid,)).fetchone()[0]
+    return con.execute("select count(*) from rsvps where event_id=? and waiting=0", (eid,)).fetchone()[0]
+
+
+def is_over(ev) -> bool:
+    return (event_span(ev["starts_at"], ev["ends_at"])[1] or datetime.max) <= datetime.now()
+
+
+def fill_seats(con, eid) -> list:
+    """Give free seats to the waiting list, longest wait first. The caller holds the write lock and commits."""
+    ev = con.execute("select * from events where id=?", (eid,)).fetchone()
+    if not ev or ev["cancelled"] or is_over(ev):
+        return []
+    free = ev["capacity"] - rsvp_count(con, eid) if ev["capacity"] else -1        # -1: no limit
+    if ev["capacity"] and free <= 0:
+        return []
+    lucky = con.execute("select * from rsvps where event_id=? and waiting=1 order by id limit ?", (eid, free)).fetchall()
+    for r in lucky:
+        con.execute("update rsvps set waiting=0 where id=?", (r["id"],))
+        add_reminder(con, eid, r["email"])
+        queue_mail(con, r["email"], f"You have a seat: {ev['title']}",
+                   f"A seat opened up, and it is yours.\n\n{event_lines(ev)}\n\nCannot make it? Give the seat to the next person: {SITE_URL}/seat/{r['token']}\n")
+    return lucky
+
+
+def event_lines(ev) -> str:
+    return f"{ev['title']}\n{fmt_dt(ev['starts_at'])} · {ev['venue'] or 'Venue to be announced'}\n{SITE_URL}/e/{ev['id']}"
+
+
+def queue_mail(con, to: str, subject: str, body: str) -> None:
+    """Email waits in the database until it is sent, so nobody waits for the mail server and a restart loses nothing."""
+    if EMAIL_ON:
+        con.execute("insert into outbox(email,subject,body,created_at) values(?,?,?,?)", (to, subject, body, now()))
+
+
+def tell_everyone(con, ev, subject: str, text: str) -> int:
+    """Email everyone with a seat, on the waiting list, or with a reminder. Returns how many people that is."""
+    emails = {r[0].lower() for r in con.execute("select email from rsvps where event_id=? union select email from reminders where event_id=?", (ev["id"], ev["id"]))}
+    for to in sorted(emails):
+        queue_mail(con, to, subject, text)
+    return len(emails)
 
 
 # --------------------------------------------------------------------------
@@ -970,7 +1022,7 @@ def moments_section(rows, title="Moments", sub="", show_club=True) -> str:
 
 def club_event_counts(con) -> dict:
     nowiso = datetime.now().strftime("%Y-%m-%dT%H:%M")
-    return {r[0]: r[1] for r in con.execute("select club_id, count(*) from events where starts_at>=? group by club_id", (nowiso,))}
+    return {r[0]: r[1] for r in con.execute("select club_id, count(*) from events where starts_at>=? and cancelled='' group by club_id", (nowiso,))}
 
 
 def excerpt(text: str, n: int = 150) -> str:
@@ -1007,7 +1059,8 @@ def event_card3d(e) -> str:
         day, mon = dt.strftime("%d"), dt.strftime("%b · %H:%M")
     except Exception:
         day, mon = "··", ""
-    soon = when_label(e["starts_at"])
+    off = bool(e["cancelled"])
+    soon = "Cancelled" if off else when_label(e["starts_at"])
     a, b = event_span(e["starts_at"], e["ends_at"])
     when = f"{a:%a %d %b · %H:%M}–{b:%H:%M}" if a else ""
     going = e["going"] if "going" in e.keys() else 0
@@ -1018,7 +1071,7 @@ def event_card3d(e) -> str:
   <span class="card-vis" data-initials="{day}">{f'<img class="card-img" src="{esc(cover)}" alt="" loading="lazy" decoding="async">' if cover else f''}<span class="card-date mono">{esc(mon)}</span>{f'<span class="card-soon mono">{soon}</span>' if soon else ''}
   {card_reveal(cover, lines, excerpt(e["description"]))}</span>
   <span class="card-copy">
-    <span class="card-kick mono">Event · {esc(e['kind'])}</span>
+    <span class="card-kick mono">{"Cancelled" if off else "Event"} · {esc(e['kind'])}</span>
     <strong>{esc(e['title'])}</strong>
     <span class="card-desc">{esc(e['club_name'])}</span>
   </span>
@@ -1040,7 +1093,7 @@ def spiral(cards: list, title: str, empty: str) -> str:
 
 def page_home(con):
     clubs = approved_clubs(con)
-    events = upcoming_events(con, 40)
+    events = [e for e in upcoming_events(con, 40) if not e["cancelled"]]
     counts = club_event_counts(con)
     mixed = []
     for i in range(max(len(clubs), len(events[:8]))):
@@ -1081,7 +1134,7 @@ def club_history(con, c, limit: int = 6) -> list:
         if h["event_id"]:
             wins.setdefault(h["event_id"], []).extend(podium(h))
     items = [(e["starts_at"], f'<a href="/e/{e["id"]}" data-bloom>{esc(e["title"])}</a>', wins.get(e["id"], []))
-             for e in con.execute("select id, title, starts_at from events where club_id=? and starts_at<?", (c["id"], nowiso))]
+             for e in con.execute("select id, title, starts_at from events where club_id=? and starts_at<? and cancelled=''", (c["id"], nowiso))]
     items += [(h["created_at"], esc(h["title"]), podium(h)) for h in hls if not h["event_id"]]
     return sorted(items, key=lambda x: x[0], reverse=True)[:limit]
 
@@ -1162,7 +1215,7 @@ def past_events(con, limit=40, club_id=None):
         "(select h.photos from highlights h where h.event_id=e.id and h.photos!='[]' order by h.id desc limit 1) as shared, "
         "(select h.winners from highlights h where h.event_id=e.id order by h.id desc limit 1) as winners "
         "from events e join clubs c on c.id=e.club_id "
-        "where e.starts_at < ? and c.status='approved' and (? is null or c.id=?) order by e.starts_at desc limit ?",
+        "where e.starts_at < ? and c.status='approved' and e.cancelled='' and (? is null or c.id=?) order by e.starts_at desc limit ?",
         (datetime.now().strftime("%Y-%m-%dT%H:%M"), club_id, club_id, limit)).fetchall()
 
 
@@ -1240,7 +1293,7 @@ def page_calendar(con, query):
         day = max(a.date(), first)
         if last < first:
             continue
-        tone = f"t{e['club_id'] % 4}" + (" is-over" if b < datetime.now() else "")
+        tone = f"t{e['club_id'] % 4}" + (" is-off" if e["cancelled"] else " is-over" if b < datetime.now() else "")
         listing.append((day, a, b, e, tone))
         while day <= last and day < after:
             days.setdefault(day, []).append((a, e, tone))
@@ -1249,13 +1302,13 @@ def page_calendar(con, query):
     for n in range((after - first).days):
         d = first + timedelta(days=n)
         on = days.get(d, [])
-        links = "".join(f'<a class="cal-ev {tone}" href="/e/{e["id"]}" data-bloom><b>{esc(e["title"])}</b><span>{a:%H:%M}</span></a>' for a, e, tone in on)
+        links = "".join(f'<a class="cal-ev {tone}" href="/e/{e["id"]}" data-bloom><b>{esc(e["title"])}</b><span>{"Cancelled" if e["cancelled"] else f"{a:%H:%M}"}</span></a>' for a, e, tone in on)
         jump = f'<a class="cal-jump {on[0][2]}" href="#e{on[0][1]["id"]}" aria-label="{d:%d %B}, {len(on)} event{"s" if len(on) > 1 else ""}">{d.day}{"<i></i>" * min(len(on), 3) if len(on) > 1 else ""}</a>' if on else ""
         cells += f'<li class="cal-day{" has-ev" if on else ""}{" is-today" if d == today else ""}"{" aria-current=date" if d == today else ""}><time datetime="{d}">{d.day}</time>{jump}{links}</li>'
     cells += "<li class=\"cal-pad\" aria-hidden=\"true\"></li>" * (-(first.weekday() + (after - first).days) % 7)
     items = "".join(
         f'<li id="e{e["id"]}"><a class="{tone}" href="/e/{e["id"]}" data-bloom><time datetime="{esc(e["starts_at"])}"><b>{a:%d}</b>{a:%a}</time>'
-        f'<span><b>{esc(e["title"])}</b>{a:%H:%M}{", " + esc(e["venue"]) if e["venue"] else ""}<br>{esc(e["club_name"])}</span></a></li>'
+        f'<span><b>{esc(e["title"])}</b>{"Cancelled" if e["cancelled"] else f"{a:%H:%M}"}{", " + esc(e["venue"]) if e["venue"] else ""}<br>{esc(e["club_name"])}</span></a></li>'
         for _, a, b, e, tone in listing)
     body = page_hero("Calendar", script="what is on, and when") + f"""
 <section class="cal" id="month">
@@ -1341,6 +1394,69 @@ def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=Fa
     return 200, layout(club["name"], body, "clubs", description=club["tagline"] or "")
 
 
+def off_tape(note: str = "") -> str:
+    """The big Cancelled strip."""
+    return (f'<div class="off" role="status"><p class="off-tape"><span class="sr-only">Cancelled</span><span aria-hidden="true">{"<b>Cancelled</b><i></i>" * 9}</span></p>'
+            f'<p class="off-note">{esc(note) or "This event is not happening."}</p></div>')
+
+
+def changes(ev) -> list:
+    """[(what, old value), ...] since the event was first announced."""
+    try:
+        old = json.loads(ev["changed"] or "{}")
+    except ValueError:
+        return []
+    out = [("time", fmt_dt(old["starts_at"]))] if old.get("starts_at") and old["starts_at"] != ev["starts_at"] else []
+    return out + ([("place", old["venue"])] if old.get("venue") and old["venue"] != ev["venue"] else [])
+
+
+def changed_note(ev) -> str:
+    got = changes(ev)
+    if not got or is_over(ev):
+        return ""
+    fresh = {"time": fmt_dt(ev["starts_at"]), "place": ev["venue"] or "Venue to be announced"}
+    return '<div class="moved" role="status">' + "".join(
+        f'<p><b>New {what}</b><span>{esc(fresh[what])}</span><s><span class="sr-only">It was </span>{esc(was)}</s></p>' for what, was in got) + "</div>"
+
+
+def page_seat(con, token, notice=""):
+    """The private page of one seat: whether you are in, and a way to give the seat up."""
+    seat = con.execute("select * from rsvps where token=? and token!=''", (token,)).fetchone()
+    ev = event_by_id(con, seat["event_id"]) if seat else None
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found") + '<p class="after mono">That seat was given up, or the link is not complete.</p>')
+    place = con.execute("select count(*) from rsvps where event_id=? and waiting=1 and id<=?", (ev["id"], seat["id"])).fetchone()[0]
+    state = "This event is cancelled" if ev["cancelled"] else f"Number {place} on the waiting list" if seat["waiting"] else "You have a seat"
+    leave = "" if ev["cancelled"] or is_over(ev) or seat["here"] else f"""
+  <form method="post" action="/seat/{esc(token)}/leave"><button class="btn btn-ghost" type="submit">{"Leave the waiting list" if seat["waiting"] else "I cannot make it, give my seat away"}</button></form>"""
+    body = f"""
+{page_hero("Your seat")}
+{changed_note(ev) if not ev["cancelled"] else ""}
+<section class="sheet open seat-page">
+  {notice}
+  <p class="seat-state">{state}</p>
+  <h2><a href="/e/{ev['id']}">{esc(ev['title'])}</a></h2>
+  <p>{fmt_dt(ev['starts_at'])}<br>{esc(ev['venue'] or 'Venue to be announced')}<br>{esc(ev['club_name'])}</p>
+  <p class="muted small">In the name of {esc(seat['name'])}. Keep this page private: anyone with the link can give the seat away.</p>
+  {leave}
+</section>"""
+    return 200, layout("Your seat", body, "events")
+
+
+def handle_leave(con, token):
+    con.execute("begin immediate")
+    seat = con.execute("select * from rsvps where token=? and token!=''", (token,)).fetchone()
+    ev = event_by_id(con, seat["event_id"]) if seat else None
+    if not ev or ev["cancelled"] or is_over(ev) or seat["here"]:
+        con.rollback()
+        return page_seat(con, token)
+    con.execute("delete from rsvps where id=?", (seat["id"],))
+    con.execute("delete from reminders where event_id=? and email=?", (ev["id"], seat["email"].lower()))
+    fill_seats(con, ev["id"])
+    con.commit()
+    return 200, layout("Done", page_hero("Done") + f'<p class="after mono">{"You are off the waiting list" if seat["waiting"] else "Your seat is free for someone else"}. <a href="/e/{ev["id"]}">Back to the event</a></p>', "events")
+
+
 def page_event(con, eid, notice="", draft=None, done=False):
     ev = event_by_id(con, eid)
     if not ev or ev["club_name"] is None:
@@ -1356,16 +1472,16 @@ def page_event(con, eid, notice="", draft=None, done=False):
         form = out_button(su["link"], "Save my seat")
     elif done:
         form = ""
-    elif full:
-        form = '<p class="notice">This event is full.</p>'
     else:
-        form = f'''
+        queue = con.execute("select count(*) from rsvps where event_id=? and waiting=1", (eid,)).fetchone()[0]
+        form = (f'<p class="full-up"><b>All seats are taken</b>{f"{queue} on the waiting list. " if queue else ""}Join the waiting list and the next free seat goes to whoever waited longest.</p>' if full else "") + f'''
   <form class="form" method="post" action="/e/{eid}/rsvp#seat">
     {ask_fields(su, draft)}
     {code_field()}
-    <button class="btn" type="submit">Save my seat</button>
+    <button class="btn" type="submit">{"Join the waiting list" if full else "Save my seat"}</button>
   </form>'''
-    clashes = [c for c in find_clashes(con, ev["starts_at"], ev["ends_at"], ev["venue"], exclude_id=eid)]
+    off = bool(ev["cancelled"])
+    clashes = [] if off else find_clashes(con, ev["starts_at"], ev["ends_at"], ev["venue"], exclude_id=eid)
     also = ""
     if clashes:
         also = '<section class="club-info also" data-reveal data-branch data-label="Same time"><p class="mono">Also happening at the same time</p><ul class="also-list">' + "".join(
@@ -1378,7 +1494,7 @@ def page_event(con, eid, notice="", draft=None, done=False):
       <button class="btn btn-ghost" type="submit">Remind me</button>
     </form>
     <p class="muted small">One email a day before, one an hour before. Every email has a one-click stop link.</p>""" if EMAIL_ON else ""
-    upcoming = (parse_dt(ev["starts_at"]) or datetime.min) > datetime.now()
+    upcoming = not off and (parse_dt(ev["starts_at"]) or datetime.min) > datetime.now()
     remind = f"""
 <section class="sheet open remind" id="remind" data-reveal data-branch data-label="Reminders">
   <p class="mono sheet-h">Reminders</p>
@@ -1395,6 +1511,7 @@ def page_event(con, eid, notice="", draft=None, done=False):
     body = f"""
 <div style="--club:{safe_accent(ev['club_accent'])}">
 {page_hero(ev['title'], ev['kind'])}
+{off_tape(ev["cancel_note"]) if off else changed_note(ev)}
 {f'<figure class="cover-wide" data-reveal><img src="{esc(ev["cover"])}" alt="" decoding="async"></figure>' if ev['cover'] else ''}
 {'<div class="with-poster">' + poster_figure(ev["poster"], ev["title"]) if ev["poster"] else ''}
 <section class="club-info" data-reveal data-branch data-label="Details">
@@ -1409,7 +1526,7 @@ def page_event(con, eid, notice="", draft=None, done=False):
 {also}
 {f'''<section class="sheet open" id="seat" data-reveal data-branch data-label="Save my seat">
   {notice}{form}
-</section>''' if (event_span(ev["starts_at"], ev["ends_at"])[1] or datetime.max) > datetime.now() else ""}
+</section>''' if not off and not is_over(ev) else ""}
 {remind}
 </div>"""
     return 200, layout(ev["title"], body, "events")
@@ -1429,10 +1546,10 @@ def rec_block(con, c, n: int) -> str:
     nowiso = datetime.now().strftime("%Y-%m-%dT%H:%M")
     roles = lines_of(c["roles"] if "roles" in keys else "") or ["New members, any year, any branch"]
     offers = lines_of(c["offers"] if "offers" in keys else "")
-    past = con.execute("select id, title, kind, starts_at from events where club_id=? and starts_at<? order by starts_at desc limit 4",
+    past = con.execute("select id, title, kind, starts_at from events where club_id=? and starts_at<? and cancelled='' order by starts_at desc limit 4",
                        (c["id"], nowiso)).fetchall()
-    n_past = con.execute("select count(*) from events where club_id=? and starts_at<?", (c["id"], nowiso)).fetchone()[0]
-    n_next = con.execute("select count(*) from events where club_id=? and starts_at>=?", (c["id"], nowiso)).fetchone()[0]
+    n_past = con.execute("select count(*) from events where club_id=? and starts_at<? and cancelled=''", (c["id"], nowiso)).fetchone()[0]
+    n_next = con.execute("select count(*) from events where club_id=? and starts_at>=? and cancelled=''", (c["id"], nowiso)).fetchone()[0]
     hls = con.execute("select title, winners, kind from highlights where club_id=? order by created_at desc limit 3", (c["id"],)).fetchall()
     wins = []
     for h in hls:
@@ -1656,20 +1773,23 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     )
     d = draft or {}
     v = lambda k, default="": esc(d.get(k, default))
+    src = con.execute("select * from events where id=? and club_id=?", (to_int(d.get("copy_of")), club["id"])).fetchone()
+    copied = (f'<p class="notice ok">Copied from {esc(src["title"])}, {fmt_dt(src["starts_at"])}. Check the date, then publish.</p><input type="hidden" name="copy_of" value="{src["id"]}">'
+              + ('<p class="muted small">Its pictures come along unless you choose new ones.</p>' if src["cover"] or src["poster"] else "")) if src else ""
     mine = con.execute(
         "select e.*, (select count(*) from reminders r where r.event_id=e.id) as reminders, "
-        "(select count(*) from rsvps r where r.event_id=e.id) as going from events e "
+        "(select count(*) from rsvps r where r.event_id=e.id and r.waiting=0) as going from events e "
         "where e.club_id=? and e.starts_at>=? order by e.starts_at",
         (club["id"], datetime.now().strftime("%Y-%m-%dT%H:%M"))).fetchall()
     rows = []
     for e in mine:
         cl = find_clashes(con, e["starts_at"], e["ends_at"], e["venue"], exclude_id=e["id"], include_club=club["id"])
-        mark = ""
-        if cl:
+        mark = '<span class="tag hard">cancelled</span>' if e["cancelled"] else ""
+        if cl and not mark:
             hard = [c for c in cl if c["same_venue"]]
             mark = (f'<span class="tag hard">venue clash: {esc(hard[0]["title"])}</span>' if hard
                     else f'<span class="tag">overlaps {len(cl)} event{"s" if len(cl) != 1 else ""}</span>')
-        rows.append(f'<tr><td><a href="/e/{e["id"]}">{esc(e["title"])}</a> {mark}</td><td><a class="btn btn-ghost" href="{base_url(token)}/event/{e["id"]}/edit" aria-label="Edit {esc(e["title"])}">Edit</a></td><td class="mono">{fmt_dt(e["starts_at"])}</td>'
+        rows.append(f'<tr><td><a href="/e/{e["id"]}">{esc(e["title"])}</a> {mark}</td><td>{event_tools(token, e)}</td><td class="mono">{fmt_dt(e["starts_at"])}</td>'
                     f'<td>{esc(e["venue"])}</td><td class="mono">{"on your page" if signup_of(e)["mode"] == "link" else e["going"]}</td><td class="mono">{e["reminders"]}</td></tr>')
     own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th></th><th>When</th><th>Venue</th><th>Signed up</th><th>Reminders</th></tr></thead><tbody>'
            + "".join(rows) + "</tbody></table></div>") if rows else '<p class="muted">No upcoming events yet.</p>'
@@ -1690,7 +1810,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
         f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/signup#signup-{e["id"]}">'
         + signup_editor(read_signup(d)[0] if d.get("_event") == e["id"] else signup_of(e))
         + '<button class="btn" type="submit">Save sign-up form</button></form></details>' for e in mine)
-    past = con.execute("select id,title,starts_at,photos from events where club_id=? and starts_at<? order by starts_at desc limit 40",
+    past = con.execute("select id,title,starts_at,photos,signup,club_id from events where club_id=? and starts_at<? and cancelled='' order by starts_at desc limit 40",
                        (club["id"], datetime.now().strftime("%Y-%m-%dT%H:%M"))).fetchall()
     hls = con.execute("select * from highlights where club_id=? order by created_at desc", (club["id"],)).fetchall()
     mine_hl = ""
@@ -1708,7 +1828,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
                 f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/photos" enctype="multipart/form-data">'
                 + (f'<div class="ph-edit">{thumbs}</div>' if have else "")
                 + '<label class="field"><span>Add photos (up to 8 at a time)</span><input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple data-shrink></label>'
-                f'<button class="btn" type="submit">Save photos</button></form><p class="mem-note"><a href="{base_url(token)}/event/{e["id"]}/edit">Edit the details</a></p></details>')
+                f'<button class="btn" type="submit">Save photos</button></form>{event_tools(token, e)}</details>')
     past_photos = "".join(photo_form(e) for e in past) or '<p class="muted">Your events appear here once they have started.</p>'
     solo = club["role"] == "events"
     joining = "" if solo else f"""<section class="section" id="applications">
@@ -1797,6 +1917,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
 <section class="section" id="add-event">
   <h2>Add an event</h2>
   <form class="form card" method="post" action="{base_url(token)}/event" enctype="multipart/form-data" data-clash-check>
+    {copied}
     <div class="grid two">
       <label class="field"><span>Title</span><input name="title" required maxlength="120" value="{v('title')}"></label>
       {picks("Kind", "kind", KINDS, d.get("kind") or "")}
@@ -1808,7 +1929,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     <div class="clash-live" aria-live="polite"></div>
     {confirm}
     <label class="field"><span>Description</span><textarea name="description" rows="4" maxlength="1500">{v('description')}</textarea></label>
-    {signup_editor(read_signup(d)[0] if d and not (d.get("_event") or d.get("_club")) else {"mode": "site", "link": "", "asks": {}, "own": []})}
+    {signup_editor(d["_signup"] if "_signup" in d else read_signup(d)[0] if d and not (d.get("_event") or d.get("_club")) else {"mode": "site", "link": "", "asks": {}, "own": []})}
     <label class="field"><span>Cover photo, landscape works best (any size; big photos are shrunk before upload)</span><input name="cover" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>
     <p class="muted small">The cover is shown at the top of the event page.</p>
     {poster_field("", "Event poster (optional, any shape)", "Your own design, shown whole on the event page, and on the home page when this is the next event. It is never cropped.")}
@@ -1861,8 +1982,8 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
 def answer_table(rows: list) -> tuple:
     """(headings, lines) for people who answered; every question asked over time gets a column."""
     heads = list(dict.fromkeys(q for r in rows for q, _ in r["pairs"]))
-    lines = [[r["name"], r["email"]] + [dict(map(tuple, r["pairs"])).get(h, "") for h in heads] + [r["created_at"][:10]] for r in rows]
-    return ["Name", "Email"] + heads + ["Date"], lines
+    lines = [[r["name"], r["email"]] + [dict(map(tuple, r["pairs"])).get(h, "") for h in heads] + ([r["state"]] if r["state"] else []) + [r["created_at"][:10]] for r in rows]
+    return ["Name", "Email"] + heads + (["Status"] if rows and rows[0]["state"] else []) + ["Date"], lines
 
 
 def people_of(con, club, eid=None) -> list:
@@ -1877,7 +1998,8 @@ def people_of(con, club, eid=None) -> list:
         pairs += json.loads(r["answers"] or "[]")
         if eid is None and r["message"]:
             pairs.append([ASKS["why"][0], r["message"]])
-        out.append({"name": r["name"], "email": r["email"], "pairs": pairs, "created_at": r["created_at"]})
+        state = "" if eid is None else f"Came {r['here'][11:16]}" if r["here"] else "Waiting list" if r["waiting"] else "Seat saved"
+        out.append({"name": r["name"], "email": r["email"], "pairs": pairs, "created_at": r["created_at"], "state": state})
     return out
 
 
@@ -2227,6 +2349,30 @@ def handle_event_photos(con, token, eid, form, files):
     return page_manage(con, token, notice=f'<p class="notice ok">{esc(ev["title"])}: {", ".join(x for x in said if x)}.</p>')
 
 
+def copy_draft(con, token, eid) -> dict:
+    """The add-event form filled in from an earlier event, moved on by whole weeks to a date still to come."""
+    _, ev = own_event(con, token, eid)
+    if not ev:
+        return {}
+    a, b = event_span(ev["starts_at"], ev["ends_at"])
+    if not a:
+        return {}
+    move = timedelta(days=7 * max(1, (datetime.now() - a).days // 7 + 1))
+    at = lambda t: (t + move).strftime("%Y-%m-%dT%H:%M")
+    return {"title": ev["title"], "kind": ev["kind"], "starts_at": at(a), "ends_at": at(b) if ev["ends_at"] not in ("", ev["starts_at"]) else "",
+            "venue": ev["venue"], "capacity": str(ev["capacity"] or 0), "description": ev["description"], "_signup": signup_of(ev), "copy_of": str(eid)}
+
+
+def copy_upload(url: str) -> str:
+    """A second copy of a picture, so deleting one event's picture leaves the other alone."""
+    f = (UPLOADS / (url or "").rsplit("/", 1)[-1]).resolve()
+    if not url or f.parent != UPLOADS.resolve() or not f.is_file():
+        return ""
+    name = secrets.token_hex(10) + f.suffix
+    (UPLOADS / name).write_bytes(f.read_bytes())
+    return f"/uploads/{name}"
+
+
 def handle_event(con, token, form, files=None):
     club = club_by_token(con, token)
     if not club:
@@ -2261,8 +2407,22 @@ def handle_event(con, token, form, files=None):
     con.commit()
     bad = set_poster(con, "events", {"id": cur.lastrowid, "poster": ""}, form, files)
     note = bad if "err" in bad else ""
+    _, src = own_event(con, token, to_int(form.get("copy_of")))
+    if src:                                          # copied from an earlier event: bring its pictures
+        if not cover:
+            con.execute("update events set cover=? where id=?", (copy_upload(src["cover"]), cur.lastrowid))
+        if not bad:
+            con.execute("update events set poster=? where id=?", (copy_upload(src["poster"]), cur.lastrowid))
+        con.commit()
     note += f'<p class="notice">Published despite {len(clashes)} overlapping event{"s" if len(clashes) != 1 else ""}.</p>' if clashes else ""
     return page_manage(con, token, notice='<p class="notice ok">Event published.</p>' + note)
+
+
+def event_tools(token, e, edit: bool = True) -> str:
+    at, name = f'{base_url(token)}/event/{e["id"]}', esc(e["title"])
+    door = "" if signup_of(e)["mode"] == "link" else f'<a class="btn btn-ghost" href="{at}/door" aria-label="Door list for {name}">Door list</a>'
+    return ('<div class="ev-tools">' + (f'<a class="btn btn-ghost" href="{at}/edit" aria-label="Edit {name}">Edit</a>' if edit else "") + door
+            + f'<a class="btn btn-ghost" href="{base_url(token)}?copy={e["id"]}#add-event" aria-label="Copy {name}">Copy</a></div>')
 
 
 def own_event(con, token, eid):
@@ -2282,6 +2442,16 @@ def page_edit_event(con, token, eid, error="", draft=None, clashes=None):
     going = rsvp_count(con, eid)
     confirm = (clash_html(clashes) + '<label class="check"><input type="checkbox" name="confirm_clash" value="1"> '
                "I have seen the clash and still want to save</label>") if clashes else ""
+    if ev["cancelled"]:
+        stop = f"""<section class="section" id="cancel"><h2>This event is cancelled</h2>
+  <form class="form card" method="post" action="{base}/event/{eid}/restore"><p class="muted small">Everyone who signed up still has their seat.</p><button class="btn btn-ghost" type="submit">It is happening after all</button></form></section>"""
+    else:
+        stop = "" if is_over(ev) else f"""<section class="section" id="cancel"><h2>Cancel this event</h2>
+  <details class="card poster-edit"><summary>It is not happening</summary>
+  <form class="form" method="post" action="{base}/event/{eid}/cancel">
+    <label class="field"><span>Why? (optional, students see this)</span><input name="cancel_note" maxlength="200" placeholder="The hall is flooded. New date soon."></label>
+    <p class="muted small">The event stays up with Cancelled across it, so nobody turns up by mistake. Sign-up closes{" and everyone who signed up gets an email" if EMAIL_ON else ""}. You can undo this.</p>
+    <button class="btn btn-ghost" type="submit">Cancel the event</button></form></details></section>"""
     body = f"""
 <p class="crumb"><a href="{base}#events">Dashboard</a> / Edit event</p>
 <h1>Edit: {esc(ev['title'])}</h1>
@@ -2300,11 +2470,14 @@ def page_edit_event(con, token, eid, error="", draft=None, clashes=None):
     {confirm}
     <label class="field"><span>Description</span><textarea name="description" rows="8" maxlength="1500">{v('description')}</textarea></label>
     <label class="field"><span>{"Replace the cover photo" if ev["cover"] else "Cover photo"} (optional, landscape works best)</span><input name="cover" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>
-    {f'<p class="muted small">{going} {"person has" if going == 1 else "people have"} signed up. If you change the time or place, tell them: their emails are on the <a href="{base}/people">People page</a>.</p>' if going else ''}
+    <label class="check"><input type="checkbox" name="tell" value="1"{" checked" if draft is None or d.get("tell") else ""}> If the time or venue changes, show it on the event page{" and email everyone who signed up" if EMAIL_ON else ""}</label>
+    {f'<p class="muted small">{going} {"person has" if going == 1 else "people have"} signed up. Email is not set up on this site, so please tell them yourself: their emails are on the <a href="{base}/people">People page</a>.</p>' if going and not EMAIL_ON else ''}
     <button class="btn" type="submit">Save changes</button>
   </form>
   <p class="muted small">The poster and the sign-up questions are changed on the <a href="{base}#posters">dashboard</a>. <a href="/e/{eid}">See the event page</a></p>
-</section>"""
+  {event_tools(token, ev, edit=False)}
+</section>
+{stop}"""
     return 200, layout("Edit event", body)
 
 
@@ -2340,13 +2513,94 @@ def handle_edit_event(con, token, eid, form, files=None):
                  clean(form.get("description", ""), 1500), cover or ev["cover"], eid))
     if starts != ev["starts_at"]:                    # a new time means the reminders are due again
         con.execute("update reminders set sent_day=0, sent_hour=0 where event_id=?", (eid,))
+    told = 0
+    if form.get("tell") and (starts != ev["starts_at"] or venue != ev["venue"]) and not ev["cancelled"]:
+        first = {"starts_at": ev["starts_at"], "venue": ev["venue"], **json.loads(ev["changed"] or "{}")}      # what was announced first
+        con.execute("update events set changed=? where id=?", (json.dumps(first), eid))
+        new = con.execute("select * from events where id=?", (eid,)).fetchone()
+        if not is_over(new):
+            what = " and ".join(w for w, on in (("time", starts != ev["starts_at"]), ("place", venue != ev["venue"])) if on)
+            told = tell_everyone(con, new, f"New {what}: {title}",
+                                 f"The {what} of this event changed.\n\nNow:\n{event_lines(new)}\n\nBefore:\n{fmt_dt(ev['starts_at'])} · {ev['venue'] or 'Venue to be announced'}\n")
+    lucky = fill_seats(con, eid)
     con.commit()
     if cover:
         drop_upload(ev["cover"])
-    note = '<p class="notice ok">Changes saved.</p>'
+    note = ('<p class="notice ok">Changes saved.' + (f" {len(lucky)} from the waiting list got a seat." if lucky else "")
+            + (f" {told} {'person is' if told == 1 else 'people are'} being emailed." if told and EMAIL_ON else "") + "</p>")
     if (files or {}).get("cover") and files["cover"][2] and not cover:
         note += '<p class="notice err">The photo could not be used. JPG, PNG or WebP under 5 MB.</p>'
     return page_edit_event(con, token, eid, note)
+
+
+def handle_cancel(con, token, eid, form, off: bool):
+    club, ev = own_event(con, token, eid)
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found"))
+    if bool(ev["cancelled"]) == off or is_over(ev):
+        return page_edit_event(con, token, eid)
+    why = clean(form.get("cancel_note", ""), 200) if off else ""
+    con.execute("update events set cancelled=?, cancel_note=? where id=?", (now() if off else "", why, eid))
+    told = tell_everyone(con, ev, f"{'Cancelled' if off else 'Back on'}: {ev['title']}",
+                         ("This event is cancelled." + (f" {why}" if why else "") if off else "This event is happening after all. Your seat is still yours.") + f"\n\n{event_lines(ev)}\n")
+    if not off:
+        fill_seats(con, eid)
+    con.commit()
+    how = "" if not told else f" {told} {'person is' if told == 1 else 'people are'} being emailed." if EMAIL_ON else \
+        f' Please tell the {told} who signed up: their emails are on the <a href="{base_url(token)}/people">People page</a>.'
+    return page_edit_event(con, token, eid, f'<p class="notice ok">{"The event is cancelled." if off else "The event is back on."}{how}</p>')
+
+
+def page_door(con, token, eid):
+    """Who is coming, with a button to tick each person off at the door."""
+    club, ev = own_event(con, token, eid)
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found"))
+    base = base_url(token)
+    rows = con.execute("select * from rsvps where event_id=? order by name collate nocase, id", (eid,)).fetchall()
+    def person(p):
+        does, word = ("out", f"Came {p['here'][11:16]}") if p["here"] else ("in", "Let in" if p["waiting"] else "Check in")
+        extra = ", ".join([a for q, a in json.loads(p["answers"] or "[]") if q != ASKS["phone"][0]][:3])
+        return (f'<li class="{"is-here" if p["here"] else ""}" data-find="{esc((p["name"] + " " + p["email"]).lower())}"><span><b>{esc(p["name"])}</b>{esc(extra or p["email"])}</span>'
+                f'<form method="post" action="{base}/event/{eid}/person/{p["id"]}/{does}"><button class="btn btn-ghost" type="submit" aria-label="{"Undo check-in for" if p["here"] else word} {esc(p["name"])}">{word}</button></form></li>')
+    seats, queue = [p for p in rows if not p["waiting"]], sorted((p for p in rows if p["waiting"]), key=lambda p: p["id"])
+    came = sum(1 for p in seats if p["here"])
+    remove = "" if not rows else f"""<details class="card poster-edit"><summary>Take someone off the list</summary>
+  <form class="form" method="post" action="{base}/event/{eid}/person/0/remove"><label class="field"><span>Who?</span><select name="who">{''.join(f'<option value="{p["id"]}">{esc(p["name"])}, {esc(p["email"])}</option>' for p in rows)}</select></label>
+  <p class="muted small">Their seat goes to the next person on the waiting list.</p><button class="btn btn-ghost" type="submit">Remove</button></form></details>"""
+    none = "People sign up for this event on your own page, so there is no list here." if signup_of(ev)["mode"] == "link" and not rows else "Nobody has signed up yet."
+    body = f"""
+<p class="crumb"><a href="{base}#events">Dashboard</a> / Door list</p>
+<h1>{esc(ev['title'])}</h1>
+<section class="section door-list" id="door" data-door>
+  <p class="door-count"><b>{came}</b> of {len(seats)} here</p>
+  <p class="muted small">{fmt_dt(ev['starts_at'])}{", " + esc(ev["venue"]) if ev["venue"] else ""}. Tap a name off as people arrive; tap again to undo. Several people can do this at once.</p>
+  {f'<ol class="door-names">{"".join(map(person, seats))}</ol>' if seats else f'<p class="muted">{none}</p>'}
+  {f'<h2>Waiting list <span class="count">{len(queue)}</span></h2><p class="muted small">Let in gives them a seat even when the event is full.</p><ol class="door-names">{"".join(map(person, queue))}</ol>' if queue else ''}
+</section>
+{remove}"""
+    return 200, layout("Door list", body)
+
+
+def handle_person(con, token, eid, pid, does, form):
+    """Check someone in or out, or take them off the list. Returns where to go next, or None."""
+    con.execute("begin immediate")
+    _, ev = own_event(con, token, eid)
+    who = to_int(form.get("who")) if does == "remove" else pid
+    seat = con.execute("select * from rsvps where id=? and event_id=?", (who, eid)).fetchone() if ev else None
+    if not ev:
+        con.rollback()
+        return None
+    if seat and does == "in":
+        con.execute("update rsvps set here=?, waiting=0 where id=?", (now(), who))
+    elif seat and does == "out":
+        con.execute("update rsvps set here='' where id=?", (who,))
+    elif seat:
+        con.execute("delete from rsvps where id=?", (who,))
+        con.execute("delete from reminders where event_id=? and email=?", (eid, seat["email"].lower()))
+        fill_seats(con, eid)
+    con.commit()
+    return f"{base_url(token)}/event/{eid}/door"
 
 
 def handle_apply(con, slug, form):
@@ -2388,16 +2642,28 @@ def handle_rsvp(con, eid, form):
     if err:
         return 400, page_event(con, eid, f'<p class="notice err">{esc(err)}</p>', form)[1]
     con.execute("begin immediate")
-    if ev["capacity"] and rsvp_count(con, eid) >= ev["capacity"]:
-        return 400, page_event(con, eid, '<p class="notice err">This event just filled up.</p>')[1]
+    ev = event_by_id(con, eid)                       # again, now that nobody else can change it
+    if not ev or ev["cancelled"] or is_over(ev):
+        con.rollback()
+        return 400, page_event(con, eid, '<p class="notice err">Sign-up for this event has closed.</p>')[1]
+    token, waiting = secrets.token_urlsafe(16), int(bool(ev["capacity"] and rsvp_count(con, eid) >= ev["capacity"]))
     try:
-        con.execute("insert into rsvps(event_id,name,email,answers,created_at) values(?,?,?,?,?)", (eid, name, email, json.dumps(answers), now()))
-        add_reminder(con, eid, email)
-        con.commit()
-        msg = ('<p class="notice ok">Your seat is saved. We will email a reminder a day and an hour before.</p>' if EMAIL_ON
-               else '<p class="notice ok">Your seat is saved. Add it to your calendar below so you get a reminder.</p>')
+        con.execute("insert into rsvps(event_id,name,email,answers,created_at,token,waiting) values(?,?,?,?,?,?,?)",
+                    (eid, name, email, json.dumps(answers), now(), token, waiting))
     except sqlite3.IntegrityError:
-        msg = '<p class="notice">That email already has a seat.</p>'
+        con.rollback()
+        return page_event(con, eid, '<p class="notice">That email already has a seat, or a place on the waiting list.</p>', done=True)
+    if waiting:
+        place = con.execute("select count(*) from rsvps where event_id=? and waiting=1", (eid,)).fetchone()[0]
+        head, more = f"You are number {place} on the waiting list.", "If a seat opens up it is yours" + (", and we will email you." if EMAIL_ON else ". Check your seat page to see.")
+    else:
+        add_reminder(con, eid, email)
+        head, more = "Your seat is saved.", "We will email a reminder a day and an hour before." if EMAIL_ON else "Add it to your calendar below so you get a reminder."
+    queue_mail(con, email, f"{'Waiting list' if waiting else 'Seat saved'}: {ev['title']}",
+               f"{head}\n\n{event_lines(ev)}\n\nCheck or give up your seat: {SITE_URL}/seat/{token}\n")
+    con.commit()
+    msg = (f'<p class="notice ok">{head} {more}</p><p class="seat-link"><a href="/seat/{token}">Your seat page</a> '
+           "Save this link. It shows your seat, and lets you give it up if you cannot come.</p>")
     return page_event(con, eid, msg, done=True)
 
 
@@ -2591,14 +2857,15 @@ def ics_events(events, name="Clubbb") -> str:
         lines += [
             "BEGIN:VEVENT", f"UID:event-{ev['id']}@clubbb", f"DTSTAMP:{stamp}",
             f"DTSTART:{ics_stamp(a)}", f"DTEND:{ics_stamp(b)}",
-            f"SUMMARY:{ics_escape(ev['title'])}", f"LOCATION:{ics_escape(ev['venue'])}",
+            f"SUMMARY:{'Cancelled: ' if ev['cancelled'] else ''}{ics_escape(ev['title'])}", f"STATUS:{'CANCELLED' if ev['cancelled'] else 'CONFIRMED'}", f"LOCATION:{ics_escape(ev['venue'])}",
             f"DESCRIPTION:{ics_escape((ev['club_name'] or '') + ' - ' + (ev['description'] or ''))}",
             f"URL:{SITE_URL}/e/{ev['id']}",
-            # reminders a day and an hour before
+        ]
+        lines += [] if ev["cancelled"] else [             # reminders a day and an hour before
             "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{ics_escape(ev['title'])} is tomorrow", "TRIGGER:-P1D", "END:VALARM",
             "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{ics_escape(ev['title'])} starts in an hour", "TRIGGER:-PT1H", "END:VALARM",
-            "END:VEVENT",
         ]
+        lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines)
 
@@ -2630,7 +2897,7 @@ def reminder_pass() -> int:
         rows = con.execute(
             "select r.*, e.title, e.starts_at, e.ends_at, e.venue, c.name as club_name from reminders r "
             "join events e on e.id=r.event_id join clubs c on c.id=e.club_id "
-            "where (r.sent_day=0 or r.sent_hour=0) and e.starts_at >= ? and e.starts_at <= ?",
+            "where (r.sent_day=0 or r.sent_hour=0) and e.cancelled='' and e.starts_at >= ? and e.starts_at <= ?",
             (nowdt.strftime("%Y-%m-%dT%H:%M"), (nowdt + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M"))).fetchall()
         for r in rows:
             start = parse_dt(r["starts_at"])
@@ -2658,12 +2925,33 @@ def reminder_pass() -> int:
     return sent
 
 
+def outbox_pass() -> int:
+    """Send waiting email. One that keeps failing is dropped after five tries."""
+    con = connect()
+    sent = 0
+    try:
+        for m in con.execute("select * from outbox order by tries, id limit 60").fetchall():
+            try:
+                send_mail(m["email"], m["subject"], m["body"])
+                con.execute("delete from outbox where id=?", (m["id"],))
+                sent += 1
+            except Exception as exc:
+                print("email failed:", exc, flush=True)
+                con.execute("update outbox set tries=tries+1 where id=?", (m["id"],))
+                con.execute("delete from outbox where tries>=5")
+            con.commit()
+    finally:
+        con.close()
+    return sent
+
+
 def reminder_loop() -> None:
     while True:
-        try:
-            reminder_pass()
-        except Exception:
-            traceback.print_exc()
+        for job in (outbox_pass, reminder_pass):
+            try:
+                job()
+            except Exception:
+                traceback.print_exc()
         time.sleep(60)
 
 
@@ -2685,7 +2973,7 @@ class App(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         # private links and typed-in values stay out of the log
-        line = re.sub(r"/(manage|r)/[A-Za-z0-9_-]+", r"/\1/***", fmt % args)
+        line = re.sub(r"/(manage|r|seat)/[A-Za-z0-9_-]+", r"/\1/***", fmt % args)
         line = re.sub(r"\?\S*", "?***", line)
         print("%s - %s" % (getattr(REQ, "ip", "") or self.address_string(), re.sub(r"[\x00-\x1f\x7f]", "", line)), flush=True)
 
@@ -2724,7 +3012,7 @@ class App(BaseHTTPRequestHandler):
         if TRUST_PROXY:                                   # the last address is the one our own proxy saw
             REQ.ip = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:60] or REQ.ip
             REQ.https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
-        REQ.private = bool(re.match(r"/(club|manage|admin|login)(/|\?|$)", self.path))
+        REQ.private = bool(re.match(r"/(club|manage|admin|login|seat)(/|\?|$)", self.path))
 
     def from_here(self) -> bool:
         """Was this form sent from our own pages? Another site must not act as someone who is logged in here."""
@@ -2798,13 +3086,14 @@ class App(BaseHTTPRequestHandler):
                     club = session_club(con)
                     if not club:
                         return self.redirect("/login")
-                    return self.send(*(page_people(con, club["id"]) if path.endswith("people") else page_manage(con, club["id"])))
-                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/edit", path)
+                    return self.send(*(page_people(con, club["id"]) if path.endswith("people") else page_manage(con, club["id"], draft=copy_draft(con, club["id"], to_int((query.get("copy") or [""])[0])))))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/(edit|door)", path)
                 if m:
                     club = None if m.group(1) else session_club(con)
                     if not m.group(1) and not club:
                         return self.redirect("/login")
-                    return self.send(*page_edit_event(con, m.group(1) or club["id"], int(m.group(2))))
+                    page = page_door if m.group(3) == "door" else page_edit_event
+                    return self.send(*page(con, m.group(1) or club["id"], int(m.group(2))))
                 if path == "/admin":
                     return self.send(*page_admin(con))
                 if path == "/calendar.ics":
@@ -2829,6 +3118,16 @@ class App(BaseHTTPRequestHandler):
                         return self.send(404, "not found", "text/plain")
                     evs = [e for e in upcoming_events(con, 200) if e["club_slug"] == club["slug"]]
                     return self.send(200, ics_events(evs, club["name"]), "text/calendar; charset=utf-8")
+                m = re.fullmatch(r"/seat/([A-Za-z0-9_-]+)", path)
+                if m:
+                    return self.send(*page_seat(con, m.group(1)))
+                if path == "/api/events":                 # keeps reminders saved in a browser up to date
+                    out = {}
+                    for i in (query.get("ids") or [""])[0].split(",")[:40]:
+                        ev = event_by_id(con, int(i)) if re.fullmatch(r"\d{1,9}", i) else None
+                        if ev:
+                            out[i] = {"title": ev["title"], "start": ev["starts_at"], "venue": ev["venue"], "off": bool(ev["cancelled"])}
+                    return self.send(200, json.dumps(out), "application/json")
                 m = re.fullmatch(r"/r/([A-Za-z0-9_-]+)/stop", path)
                 if m:
                     return self.send(*page_stop(con, m.group(1)))
@@ -2850,7 +3149,7 @@ class App(BaseHTTPRequestHandler):
                                      {"Content-Disposition": f'attachment; filename="{got[0]}.csv"', "Cache-Control": "no-store"})
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)", path)
                 if m:
-                    return self.send(*page_manage(con, m.group(1)))
+                    return self.send(*page_manage(con, m.group(1), draft=copy_draft(con, m.group(1), to_int((query.get("copy") or [""])[0]))))
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)/people", path)
                 if m:
                     return self.send(*page_people(con, m.group(1)))
@@ -2944,6 +3243,19 @@ class App(BaseHTTPRequestHandler):
                     if not m.group(1) and not club:
                         return self.redirect("/login")
                     return self.send(*handle_event_poster(con, m.group(1) or club["id"], int(m.group(2)), form, files))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/(cancel|restore)", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*handle_cancel(con, m.group(1) or club["id"], int(m.group(2)), form, m.group(3) == "cancel"))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/person/(\d+)/(in|out|remove)", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    to = handle_person(con, m.group(1) or club["id"], int(m.group(2)), int(m.group(3)), m.group(4), form)
+                    return self.redirect(to) if to else self.send(404, layout("Not found", page_hero("Not found")))
                 m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/edit", path)
                 if m:
                     club = None if m.group(1) else session_club(con)
@@ -2989,6 +3301,9 @@ class App(BaseHTTPRequestHandler):
                 m = re.fullmatch(r"/c/([a-z0-9-]+)/apply", path)
                 if m:
                     return self.send(*handle_apply(con, m.group(1), form))
+                m = re.fullmatch(r"/seat/([A-Za-z0-9_-]+)/leave", path)
+                if m:
+                    return self.send(*handle_leave(con, m.group(1)))
                 m = re.fullmatch(r"/e/(\d+)/rsvp", path)
                 if m:
                     return self.send(*handle_rsvp(con, int(m.group(1)), form))
