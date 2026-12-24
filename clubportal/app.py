@@ -876,12 +876,12 @@ def melt_deco() -> str:
     return '<div class="neon-hero melt" aria-hidden="true"><div class="nh-tex"></div><div class="ml-glow"></div><div class="ml-warp"></div></div>'
 
 
-def hero(word: str, kicker: str = "", fill: float = 0.34, tall: bool = False, cue: str = "Scroll", script: str = "", deco: str = "") -> str:
+def hero(word: str, kicker: str = "", fill: float = 0.34, tall: bool = False, cue: str = "Scroll", script: str = "", deco: str = "", look: str = "") -> str:
     return f"""<section class="intro{' intro-tall' if tall else ''}{' has-deco' if deco else ' has-tex'}" data-intro>
   <div class="intro-stage">
     {deco or sub_deco()}
     {f'<p class="kicker mono">{esc(kicker)}</p>' if kicker else ''}
-    {f'<h1 class="sr-only neon-title">{esc(word)}</h1>' if deco else glitch_title(word)}
+    {f'<h1 class="sr-only neon-title">{esc(word)}</h1>' if deco else glitch_title(word, look)}
     {f'<p class="neon-script" aria-hidden="true">{esc(script)}</p>' if script else ''}
     {f'<p class="cue mono"><span>{cue}</span></p>' if cue else ''}
   </div>
@@ -968,12 +968,12 @@ def interlude(event) -> str:
 </section>"""
 
 
-def page_hero(word: str, kicker: str = "", script: str = "") -> str:
+def page_hero(word: str, kicker: str = "", script: str = "", look: str = "") -> str:
     """Short heading for inner pages (no scroll stage)."""
     return f"""<section class="page-hero">
   {melt_deco()}
   {f'<p class="kicker mono">{esc(kicker)}</p>' if kicker else ''}
-  {glitch_title(word, "gt-page")}
+  {glitch_title(word, ("gt-page " + look).strip())}
   {f'<p class="neon-script" aria-hidden="true">{esc(script)}</p>' if script else ''}
 </section>"""
 
@@ -1400,7 +1400,7 @@ def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=Fa
   {cards}<div class="mem-foot">{add}</div></section>"""
     body = f"""
 <div style="--club:{safe_accent(club['accent'])}">
-{hero(club['name'], club['category'], 0.36, cue="")}
+{hero(club['name'], club['category'], 0.36, cue="", look="gt-clear")}
 {f'<figure class="cover-wide" data-reveal><img src="{esc(club["cover"])}" alt="" decoding="async"></figure>' if club['cover'] else ''}
 <section class="stories is-single">{club_story(con, club, club["id"] - 1, full=True, links=" · ".join(links))}</section>
 {spiral([event_card3d(e) for e in events], "Events", "No upcoming events from this club.") if events else ''}
@@ -1902,7 +1902,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
                    'I have seen the clash and still want to publish</label>'
                    '<p class="muted small">Choose the cover and poster again if you picked them.</p>')
     body = f"""
-{page_hero(club['name'], "Dashboard", "your events" if solo else "your club")}
+{page_hero(club['name'], "Dashboard", "your events" if solo else "your club", "gt-clear")}
 <section class="hero compact dash-top">
   <p class="lede">{f"Add events, then add photos once they are over. {evs} events so far." if solo else f"Edit the page, add events, and read applications. {evs} events · {apps} applications."}</p>
   {status}{"" if "Poster" in notice else notice}{"" if d.get("_event") or d.get("_club") else error}
