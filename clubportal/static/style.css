@@ -1163,3 +1163,8 @@ main :is(.section, .card, .su, .go-out, .sheet) .small { font: 400 17px/1.45 var
 .notice code { overflow-wrap: anywhere; user-select: all; }
 main > h1, main > .lede { margin-left: auto !important; margin-right: auto !important; } main > .lede { max-width: none; }
 main > form { margin-bottom: 60px; }
+
+/* a club's own poster, in the place of the drawn one */
+.own-poster { display: block; width: auto; height: auto; max-width: 100%; max-height: 74vh; margin: 0 auto; transform: rotate(-2.2deg); }
+.poster-fig.is-own { margin: 0 auto; transform: rotate(-2.2deg); } .poster-fig.is-own:hover { transform: rotate(-.6deg) scale(1.01); } .poster-fig.is-own img { max-height: 74vh; }
+.story:nth-of-type(even) .own-poster { transform: rotate(2.2deg); } .rp-tilt .own-poster { transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)) rotate(2.5deg); }

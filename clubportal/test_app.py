@@ -261,6 +261,20 @@ class Attacks(unittest.TestCase):
         self.assertEqual((b.status, b.head["Content-Type"]), (200, "image/jpeg"))
         self.assertEqual(Browser().go("/login", {"email": "a@b.co", "password": "x" * 400_000}).status, 413)
 
+    def test_club_poster(self):
+        jpg = b"\xff\xd8\xff" + b"0" * 400_000
+        b = club("Poster Club")
+        self.assertIn("Poster saved", b.go("/club/poster", {}, [("poster", jpg)]).text)
+        url = one("select poster from clubs where id=?", b.id)[0]
+        for path in ("/clubs", "/c/poster-club", "/registrations"):
+            self.assertIn(url, Browser().go(path).text, path)
+        b.go("/club/poster", {"poster_remove": "1"})
+        self.assertEqual(Browser().go(url).status, 404)
+        self.assertEqual(Browser().go("/club/poster", {}).status, 303)
+        n = Browser().go("/register", {"campus_code": "ROSE-1", "name": "Early Poster", "email": "e@x.edu", "password": PW, "password2": PW}, [("poster", jpg)])
+        self.assertEqual(n.status, 201)
+        self.assertTrue(one("select poster from clubs where name='Early Poster'")[0])
+
     def test_mail_headers(self):
         sent = []
 

@@ -258,6 +258,15 @@
       box.style.setProperty("--pi", lum > 0.42 ? "#0b0b0c" : "#f7f7f2");
     }
     form.addEventListener("input", draw); draw();
+    // a poster of their own takes the place of the drawn one
+    var pic = null, note = document.querySelector(".rp-note"), drawn = note && note.textContent;
+    form.elements.poster.addEventListener("change", function () {
+      var f = this.files[0];
+      if (pic) { URL.revokeObjectURL(pic.src); pic.remove(); pic = null; }
+      if (f && /^image\//.test(f.type)) { pic = new Image(); pic.className = "own-poster"; pic.alt = ""; pic.src = URL.createObjectURL(f); box.parentNode.appendChild(pic); }
+      box.style.display = pic ? "none" : "";
+      if (note) note.textContent = pic ? "Your own poster" : drawn;
+    });
     if (reduced) return;
     // the poster glitches for a moment when something big changes
     var tilt = box.parentNode, busy = 0;

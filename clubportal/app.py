@@ -987,7 +987,7 @@ def card_reveal(cover: str, lines: list, desc: str) -> str:
 
 def club_card3d(c, n_events: int = 0) -> str:
     keys = c.keys()
-    cover = c["cover"] if "cover" in keys else ""
+    cover = c["cover"] or c["poster"] or ""
     lines = [esc(c["category"]), f"{n_events} upcoming event{'s' if n_events != 1 else ''}" if n_events else "",
              "Taking applications" if c["join_open"] else ""]
     return f"""<a class="card3d{' has-img' if cover else ''}" href="/c/{esc(c['slug'])}" data-bloom style="--club:{safe_accent(c['accent'])}">
@@ -1087,7 +1087,9 @@ def club_history(con, c, limit: int = 6) -> list:
 
 
 def club_poster(c, n: int) -> str:
-    """A poster drawn from the club's own name, category and tagline."""
+    """The club's own poster, or one drawn from its name, category and tagline."""
+    if c["poster"]:
+        return f'<img class="own-poster" src="{esc(c["poster"])}" alt="" loading="lazy" decoding="async">'
     k = n % 5 + 1
     return f"""<div class="reg-poster cp n{k}" aria-hidden="true" style="--len:{longest(c['name'])}">
     <span class="rp-top mono"><span>{esc(c['category'])}</span><span>Clubbb {(c['created_at'] or '')[:4]}</span></span>
@@ -1121,7 +1123,7 @@ def club_story(con, c, n: int = 0, full: bool = False, links: str = "") -> str:
   <div class="pe-more"><p>{esc(h['caption'])}</p>{f'<ol class="pe-won">{won}</ol>' if won else ''}</div>{photo_strip(json.loads(h['photos'] or '[]'), h['title'], 5)}</li>'''))
         rows.sort(key=lambda x: x[0], reverse=True)
         return f"""<article class="tale" style="--hot:var(--n{n % 5 + 1})">
-  <div class="tale-side" data-reveal>{club_poster(c, n)}</div>
+  <div class="tale-side" data-reveal>{poster_figure(c["poster"], c["name"], "is-own") or club_poster(c, n)}</div>
   <div class="tale-text" data-reveal><p class="tale-tag">{esc(c["tagline"] or "")}</p><div class="tale-body">{paragraphs(c["about"])}</div>{f'<p class="tale-links">{links}</p>' if links else ''}</div>
   {f'<div class="tale-photos" data-reveal>{photo_strip(photos, c["name"], 8)}</div>' if photos else ''}
 </article>
@@ -1227,10 +1229,9 @@ def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=Fa
     join = ""
     if club["join_open"]:
         su = signup_of(club)
-        poster = f'<div class="join-poster" data-reveal>{poster_figure(club["poster"], club["name"])}</div>' if club["poster"] else ""
         word = f'<span class="sr-only">Apply to join</span><span class="jb-word" aria-hidden="true">{glitch("Apply", "g2")} {glitch("to join", "g2")}</span>'
         if su["mode"] == "link":
-            join = f"""{poster}
+            join = f"""
 <div class="sheet join-big" id="join" data-reveal data-branch data-label="Join">
   <a class="jb-out" href="{esc(su['link'])}" target="_blank" rel="noopener noreferrer">{word}<span class="jb-host">Opens {esc(link_host(su['link']))}</span></a>
 </div>"""
@@ -1240,7 +1241,7 @@ def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=Fa
     {code_field()}
     <button class="btn" type="submit">Send application</button>
   </form>"""
-            join = f"""{poster}
+            join = f"""
 <details class="sheet join-big" id="join" data-reveal data-branch data-label="Join"{' open' if notice else ''}>
   <summary>{word}</summary>
   {notice}
@@ -1449,12 +1450,13 @@ def page_register(con, error=""):
 <div class="reg">
 <section class="sheet open" data-reveal data-branch data-label="Register">
 {error}
-<form class="form" method="post" action="/register" data-club-preview>
+<form class="form" method="post" action="/register" enctype="multipart/form-data" data-club-preview>
   <label class="field"><span>Club name</span><input name="name" required maxlength="80" placeholder="Robotics Club"></label>
   {category_field(con)}
   <label class="field"><span>Tagline</span><input name="tagline" maxlength="120" placeholder="It worked on our machine."></label>
   <label class="field"><span>About</span><textarea name="about" rows="5" maxlength="2000" placeholder="Two short paragraphs. Leave a blank line between them."></textarea></label>
   <label class="field"><span>Club colour</span><input name="accent" type="color" value="#ff3ea5"></label>
+  <label class="field"><span>Your own poster (optional, any shape)</span><input name="poster" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>
   <label class="field"><span>Club email (you log in with this)</span><input name="email" type="email" required maxlength="120" placeholder="club@example.com" autocomplete="email"></label>
   <div class="grid two">
     <label class="field"><span>Password (8+ characters)</span><input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
@@ -1609,9 +1611,14 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
                     f'<td>{esc(e["venue"])}</td><td class="mono">{"on your page" if signup_of(e)["mode"] == "link" else e["going"]}</td><td class="mono">{e["reminders"]}</td></tr>')
     own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th>When</th><th>Venue</th><th>Signed up</th><th>Reminders</th></tr></thead><tbody>'
            + "".join(rows) + "</tbody></table></div>") if rows else '<p class="muted">No upcoming events yet.</p>'
-    posters = "".join(
+    posters = "" if club["role"] == "events" else (
+        f'<details class="card poster-edit" open><summary>{"Change your" if club["poster"] else "Add your own"} club poster</summary>'
+        f'<form class="form" method="post" action="{base_url(token)}/poster#posters" enctype="multipart/form-data">'
+        + poster_field(club["poster"], "Club poster (any shape)", "Replaces the poster we draw for you on your page, the Clubs page and Club registrations. Shown whole, never cropped.")
+        + '<button class="btn" type="submit">Save club poster</button></form></details>')
+    posters += "".join(
         f'<details class="card poster-edit"><summary>{"Change the" if e["poster"] else "Add a"} poster: {esc(e["title"])}</summary>'
-        f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/poster" enctype="multipart/form-data">'
+        f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/poster#posters" enctype="multipart/form-data">'
         + poster_field(e["poster"], "Poster (any shape)", "Shown whole, never cropped.")
         + '<button class="btn" type="submit">Save poster</button></form></details>' for e in mine)
     signups = "".join(
@@ -1686,7 +1693,6 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     <label class="field"><span>Looking for, one per line</span><textarea name="roles" rows="4" maxlength="800" placeholder="First-years who like building things&#10;A design lead&#10;Someone to run our Instagram">{esc(club['roles'])}</textarea></label>
     <label class="field"><span>What members get, one per line</span><textarea name="offers" rows="4" maxlength="800" placeholder="Weekly build nights&#10;Travel to two competitions a year&#10;Mentoring from seniors">{esc(club['offers'])}</textarea></label>
     <label class="field"><span>Applications close on (optional)</span><input name="recruit_until" type="date" value="{esc(club['recruit_until'][:10])}"></label>
-    {poster_field(club["poster"], "Hiring poster (optional, any shape)", "Shown whole on Club registrations and above your application form. It is never cropped.")}
     <button class="btn" type="submit">Save page</button>
   </form>
 </section>"""
@@ -1700,10 +1706,16 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
   <p class="eyebrow">Dashboard</p>
   <h1>{esc(club['name'])}</h1>
   <p class="lede">{f"Add events, then add photos once they are over. {evs} events so far." if solo else f"Edit the page, add events, and read applications. {evs} events · {apps} applications."}</p>
-  {status}{notice}{"" if d.get("_event") or d.get("_club") else error}
+  {status}{"" if "Poster" in notice else notice}{"" if d.get("_event") or d.get("_club") else error}
 </section>
 
-<nav class="dash-nav" aria-label="Dashboard">{"" if solo else '<a href="#page">Page</a><a href="#applications">Applications</a>'}<a href="#events">Events</a><a href="#add-event">Add an event</a><a href="#past-photos">Photos</a><a href="#highlights">Winners</a><a href="#login">Login</a><a href="{base_url(token)}/people">People →</a></nav>
+<nav class="dash-nav" aria-label="Dashboard"><a href="#posters">Posters</a>{"" if solo else '<a href="#page">Page</a><a href="#applications">Applications</a>'}<a href="#events">Events</a><a href="#add-event">Add an event</a><a href="#past-photos">Photos</a><a href="#highlights">Winners</a><a href="#login">Login</a><a href="{base_url(token)}/people">People →</a></nav>
+
+<section class="section" id="posters">
+  <h2>Posters</h2>
+  {notice if "Poster" in notice else ""}
+  {posters or '<p class="muted">Add an event first, then give it a poster here.</p>'}
+</section>
 
 {profile}
 {joining}
@@ -1712,7 +1724,6 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
   <h2>Your upcoming events</h2>
   {own}
   {signups}
-  {posters}
 </section>
 
 <section class="section" id="past-photos">
@@ -2021,7 +2032,7 @@ def ok_email(value: str) -> bool:
     return bool(re.fullmatch(r"[^\s@<>\"',;:()]+@[^\s@<>\"',;:()]+\.[^\s@<>\"',;:()]+", value or ""))
 
 
-def handle_register(con, form):
+def handle_register(con, form, files=None):
     if not student_ok(con, form):
         return 403, page_register(con, CODE_ERR)[1]
     name = clean(form.get("name", ""), 80)
@@ -2052,6 +2063,7 @@ def handle_register(con, form):
     con.execute("update clubs set roles=?, offers=? where slug=?", (clean(form.get("roles", ""), 800), clean(form.get("offers", ""), 800), slug))
     con.commit()
     club = con.execute("select * from clubs where slug=?", (slug,)).fetchone()
+    set_poster(con, "clubs", club, form, files)
     login_club(club)
     return page_registered(con, club, token)
 
@@ -2105,12 +2117,23 @@ def handle_signup(con, token, eid, form):
     return page_manage(con, token, notice=f'<p class="notice ok" id="saved">{esc(what)} saved. {signup_line(cfg)}.</p>')
 
 
+def handle_club_poster(con, token, form, files):
+    club = club_by_token(con, token)
+    if not club or club["role"] == "events":
+        return 404, layout("Not found", page_hero("Not found"))
+    note = set_poster(con, "clubs", club, form, files) or NO_POSTER
+    return page_manage(con, token, notice=note)
+
+
+NO_POSTER = '<p class="notice err">Poster not changed: choose a file first.</p>'
+
+
 def handle_event_poster(con, token, eid, form, files):
     club = club_by_token(con, token)
     ev = con.execute("select * from events where id=? and club_id=?", (eid, club["id"])).fetchone() if club else None
     if not ev:
         return 404, layout("Not found", page_hero("Not found"))
-    note = set_poster(con, "events", ev, form, files) or '<p class="notice">Choose a poster file first.</p>'
+    note = set_poster(con, "events", ev, form, files) or NO_POSTER
     return page_manage(con, token, notice=note)
 
 
@@ -2507,7 +2530,7 @@ _gz = {}      # compressed copies of scripts and styles, by name
 # Only this site's own scripts run, nothing can frame it, and forms can only post back here.
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; "
        "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
-MAX_FORM, MAX_UPLOAD = 256 * 1024, 45 * 1024 * 1024
+MAX_FORM, MAX_POSTER, MAX_UPLOAD = 256 * 1024, 6 * 1024 * 1024, 45 * 1024 * 1024
 
 
 class App(BaseHTTPRequestHandler):
@@ -2691,14 +2714,15 @@ class App(BaseHTTPRequestHandler):
                 # only people who are logged in (or hold a manage link) may send big files
                 m = re.match(r"/manage/([A-Za-z0-9_-]+)/", path)
                 known = club_by_token(con, m.group(1)) if m else session_club(con) if path.startswith("/club/") else None
-                if int(length) > (MAX_UPLOAD if known else MAX_FORM):
+                most = MAX_UPLOAD if known else MAX_POSTER if path == "/register" else MAX_FORM
+                if int(length) > most:
                     return self.send(413, layout("Too large", page_hero("Too large") + '<p class="after mono">That upload is too big. Try fewer or smaller photos.</p>'))
                 if too_many("post", 600):
                     return self.send(429, layout("Slow down", page_hero("Slow down") + '<p class="after mono">Too many forms from here. Wait a few minutes.</p>'))
                 count_try("post")
                 form, files = read_form(self)
                 if path == "/register":
-                    status, body = handle_register(con, form)
+                    status, body = handle_register(con, form, files)
                     return self.send(status, body)
                 if path == "/organise":
                     return self.send(*handle_organise(con, form))
@@ -2742,6 +2766,12 @@ class App(BaseHTTPRequestHandler):
                         ok = delete_highlight(con, int(m.group(2)), club["id"])
                         return self.send(*page_manage(con, token, notice='<p class="notice ok">Deleted.</p>' if ok else ""))
                     return self.send(*handle_highlight(con, token, form, files))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/poster", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*handle_club_poster(con, m.group(1) or club["id"], form, files))
                 m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/poster", path)
                 if m:
                     club = None if m.group(1) else session_club(con)
