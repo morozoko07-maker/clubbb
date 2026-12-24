@@ -1306,12 +1306,18 @@ def page_calendar(con, query):
         on = days.get(d, [])
         block = lambda a, e, tone: (f'<a class="cal-ev {tone}" href="/e/{e["id"]}" title="{esc(e["title"])}" data-bloom><b>{esc(e["title"])}</b>'
                                     f'<span>{"Cancelled" if e["cancelled"] else f"{a:%H:%M}"}</span></a>')
-        links = "".join(block(*x) for x in (on if len(on) < 4 else on[:2]))
-        if len(on) > 3:
-            links += f'<details class="cal-more"><summary>+ {len(on) - 2} more</summary><div>{"".join(block(*x) for x in on[2:])}</div></details>'
-        bands = "".join(f'<i class="{t}"></i>' for _, _, t in on[:4]) if len(on) > 1 else ""
-        jump = f'<a class="cal-jump {on[0][2]}" href="#e{on[0][1]["id"]}" aria-label="{d:%d %B}, {len(on)} event{"s" if len(on) > 1 else ""}">{bands}<b>{d.day}</b></a>' if on else ""
-        cells += f'<li class="cal-day{" has-ev" if on else ""}{" n-many" if len(on) > 2 else " n-two" if len(on) == 2 else ""}{" is-today" if d == today else ""}"{" aria-current=date" if d == today else ""}><time datetime="{d}">{d.day}</time>{jump}{links}</li>'
+        if len(on) > 1:                                      # a busy day: tap it to see everything that is on
+            rows_ = "".join(f'<a class="{t}" href="/e/{e["id"]}" data-bloom><time>{a:%H:%M}</time><span><b>{esc(e["title"])}</b>'
+                            f'{"Cancelled. " if e["cancelled"] else ""}{esc(e["venue"] or "Venue to be announced")}<br>{esc(e["club_name"])}</span></a>' for a, e, t in on)
+            bands = "".join(f'<i class="{t}"></i>' for _, _, t in on[:4])
+            links = (f'<details class="cal-busy"><summary aria-label="{d:%d %B}: {len(on)} events"><span class="bands" aria-hidden="true">{bands}</span>'
+                     f'<b class="n"><span>{len(on)}</span> events</b><b class="d">{d.day}</b></summary>'
+                     f'<div class="cal-sheet"><p>{d:%A} {d.day} {d:%B}<button type="button" class="cal-x" aria-label="Close">×</button></p>{rows_}</div></details>')
+            jump = ""
+        else:
+            links = "".join(block(*x) for x in on)
+            jump = f'<a class="cal-jump {on[0][2]}" href="#e{on[0][1]["id"]}" aria-label="{d:%d %B}, 1 event">{d.day}</a>' if on else ""
+        cells += f'<li class="cal-day{" has-ev" if on else ""}{" is-busy" if len(on) > 1 else ""}{" is-today" if d == today else ""}"{" aria-current=date" if d == today else ""}><time datetime="{d}">{d.day}</time>{jump}{links}</li>'
     cells += "<li class=\"cal-pad\" aria-hidden=\"true\"></li>" * (-(first.weekday() + (after - first).days) % 7)
     items = "".join(
         f'<li id="e{e["id"]}"{" class=same" if n and listing[n - 1][0] == day else ""}><a class="{tone}" href="/e/{e["id"]}" data-bloom><time datetime="{esc(e["starts_at"])}"><b>{a:%d}</b>{a:%a}</time>'

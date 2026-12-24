@@ -145,6 +145,18 @@
     }
   }
 
+  // ------------------------------------------- calendar: one busy day open at a time; close it by ×, Escape or tapping elsewhere
+  (function () {
+    var days = document.querySelectorAll(".cal-busy"); if (!days.length) return;
+    function shut(but) { days.forEach(function (d) { if (d !== but && d.open) d.open = false; }); }
+    document.addEventListener("click", function (e) {
+      var d = e.target.closest(".cal-busy"), x = e.target.closest(".cal-x");
+      if (x) { d.open = false; d.querySelector("summary").focus({ preventScroll: true }); return; }
+      shut(d);
+    });
+    document.addEventListener("keydown", function (e) { if (e.key !== "Escape") return; var o = document.querySelector(".cal-busy[open]"); if (o) { o.open = false; o.querySelector("summary").focus({ preventScroll: true }); } });
+  })();
+
   // ------------------------------------------- door list: tick people off without reloading the page
   (function () {
     var door = document.getElementById("door"); if (!door) return;

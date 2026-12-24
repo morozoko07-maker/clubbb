@@ -134,8 +134,8 @@ class BusyDay(unittest.TestCase):
         for n in range(7):
             b.go("/club/event", {"title": f"Busy {n}", "kind": "talk", "starts_at": f"2031-05-05T{9 + n:02}:00", "ends_at": f"2031-05-05T{9 + n:02}:50"})
         page = Browser().go("/calendar?m=2031-05").text
-        self.assertIn("+ 5 more", page)
-        tones = re.findall(r'class="cal-ev (t\d)', page)
+        self.assertIn("<span>7</span> events", page)
+        tones = re.findall(r'<a class="(t\d)" href="/e/\d+" data-bloom><time>\d', page)
         self.assertEqual(len(tones), 7)
         self.assertTrue(all(x != y for x, y in zip(tones, tones[1:])), tones)
 
