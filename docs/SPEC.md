@@ -1,6 +1,6 @@
 # Campus Clubs — build spec
 
-> Original build notes from the first version. Routes and the data model are still accurate; the "Design" section is out of date (see the main README for the current look).
+> Original build notes from the first version, kept for history. The README describes the site as it is now.
 
 A self-hostable club portal: clubs register, get a page they can customise, post
 events; students browse clubs, see a calendar, RSVP and apply to join.

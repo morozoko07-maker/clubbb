@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Load demo clubs and events from seed.json. Safe to run twice."""
 import json
+import secrets
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,10 +29,9 @@ def main() -> int:
         return (d + shift).strftime("%Y-%m-%dT%H:%M") if d else ""
 
     ids = {}
-    links = []
     for club in data["clubs"]:
         slug = club["slug"]
-        token = f"demo-{slug}"
+        token = secrets.token_urlsafe(24)
         con.execute(
             "insert into clubs(slug,name,category,tagline,about,accent,banner,email,instagram,"
             "website,join_open,status,manage_hash,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -46,7 +46,6 @@ def main() -> int:
             ),
         )
         ids[slug] = con.execute("select id from clubs where slug=?", (slug,)).fetchone()[0]
-        links.append(f"/manage/{token}")
 
     for ev in data["events"]:
         con.execute(
@@ -80,14 +79,14 @@ def main() -> int:
         (ids["torque-robotics"], None, "outside", "Inter-college Robo Race", "Our line follower finished second out of 23 teams.",
          json.dumps([{"place": "2nd", "name": "Torque Robotics (Kiran, Divya)"}]), "[]", now(), until7))
 
-    demo_pw = hash_password("clubbb-demo")
+    password = f"demo-{secrets.token_hex(4)}"
+    demo_pw = hash_password(password)
     con.execute("update clubs set pw_hash=?", (demo_pw,))
     con.commit()
     print(f"Seeded {len(data['clubs'])} clubs and {len(data['events'])} events.")
-    print("Demo club login: any demo club's email, password  clubbb-demo")
-    print("Demo manage links:")
-    for link in links:
-        print("  http://localhost:8770" + link)
+    print(f"Demo club login: any demo club's email, for example {data['clubs'][0]['email']}")
+    print(f"Password (made just now, shown only once):  {password}")
+    print("Suspend the demo clubs on the admin page before real students use the site.")
     return 0
 
 

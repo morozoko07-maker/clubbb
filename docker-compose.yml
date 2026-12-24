@@ -1,0 +1,32 @@
+# Clubbb with automatic HTTPS:  cp .env.example .env  (fill it in), then  docker compose up -d --build
+services:
+  app:
+    build: ./clubportal
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      SITE_URL: https://${DOMAIN:?Set DOMAIN in .env}
+      TRUST_PROXY: "1"
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    logging: &logs
+      options: { max-size: "10m", max-file: "5" }
+  web:
+    image: docker.io/library/caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on: [app]
+    logging: *logs
+volumes:
+  data:
+  caddy:

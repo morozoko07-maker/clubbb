@@ -2,6 +2,7 @@
 clubportal/portal.db
 clubportal/portal.db-*
 clubportal/data/
+clubportal/uploads/
 clubportal/.admin_key
 clubportal/.secret_key
 clubportal/.campus_code
@@ -24,3 +25,13 @@ Thumbs.db
 .playwright/
 .playwright-cli/
 node_modules/
+
+# fonts whose licence does not allow sharing the files: see clubportal/get_fonts.py
+clubportal/static/fonts/Panchang*
+clubportal/static/fonts/Chubbo*
+clubportal/static/fonts/Gambarino*
+clubportal/static/fonts/Dirtyline*
+clubportal/static/fonts/ITF-FFL.txt
+
+# only right for one computer
+open-on-phone.png

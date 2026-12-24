@@ -5,19 +5,26 @@ Python standard library only. Run:  python3 app.py  → http://localhost:8770
 """
 from __future__ import annotations
 
+import csv
+import gzip
 import hashlib
 import hmac
+import io
 import html
 import json
 import os
 import re
 import secrets
+import signal
 import smtplib
 import sqlite3
+import ssl
+import sys
 import threading
 import time
 import traceback
 import urllib.parse
+import zipfile
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from http.cookies import SimpleCookie
@@ -39,6 +46,9 @@ SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "reminders@clubbb.example")
 EMAIL_ON = bool(SMTP_HOST)
+# set to 1 only when a proxy (Caddy, Nginx, cloudflared) sits in front: it tells the site the visitor's real address
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "") == "1"
+KEEP_BACKUPS = int(os.environ.get("KEEP_BACKUPS", "14"))
 
 CATEGORIES = ["technical", "cultural", "sports", "social", "academic", "media"]
 KINDS = ["hackathon", "talk", "workshop", "interview", "meetup", "sports", "cultural"]
@@ -86,21 +96,14 @@ CREATE TABLE IF NOT EXISTS applications (
 # storage
 # --------------------------------------------------------------------------
 def connect() -> sqlite3.Connection:
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
     return con
 
 
 def admin_key() -> str:
-    key = os.environ.get("ADMIN_KEY")
-    if key:
-        return key
-    f = ROOT / ".admin_key"
-    if not f.exists():
-        f.write_text(secrets.token_urlsafe(18))
-        f.chmod(0o600)
-    return f.read_text().strip()
+    return os.environ.get("ADMIN_KEY", "").strip() or _secret_file(".admin_key", lambda: secrets.token_urlsafe(18))
 
 
 # --------------------------------------------------------------------------
@@ -109,12 +112,22 @@ def admin_key() -> str:
 REQ = threading.local()          # per-request cookies in, cookies out
 
 
+def _secret_path(name: str) -> Path:
+    return ROOT / name if (ROOT / name).exists() or "PORTAL_DATA" not in os.environ else DATA / name
+
+
 def _secret_file(name: str, make) -> str:
-    f = ROOT / name
+    f = _secret_path(name)
     if not f.exists():
-        f.write_text(make())
-        f.chmod(0o600)
+        write_private(f, make())
     return f.read_text().strip()
+
+
+def write_private(f: Path, text: str) -> None:
+    """Only the account that runs the site can read it."""
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        out.write(text)
 
 
 def secret_key() -> bytes:
@@ -122,7 +135,7 @@ def secret_key() -> bytes:
 
 
 def campus_code() -> str:
-    """The code students type once to RSVP, apply, set reminders or register a club."""
+    """The code students type once to save a seat, apply, set reminders or register a club."""
     env = os.environ.get("CAMPUS_CODE", "").strip()
     if env:
         return env
@@ -131,19 +144,20 @@ def campus_code() -> str:
 
 
 def set_campus_code(code: str) -> None:
-    f = ROOT / ".campus_code"
-    f.write_text(code)
-    f.chmod(0o600)
+    write_private(_secret_path(".campus_code"), code)
 
 
 def sign(msg: str) -> str:
     return hmac.new(secret_key(), msg.encode(), hashlib.sha256).hexdigest()[:40]
 
 
+HASH_ROUNDS = 600_000
+
+
 def hash_password(pw: str) -> str:
     salt = secrets.token_hex(16)
-    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
-    return f"pbkdf2$200000${salt}${h}"
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), HASH_ROUNDS).hex()
+    return f"pbkdf2${HASH_ROUNDS}${salt}${h}"
 
 
 def check_password(pw: str, stored: str) -> bool:
@@ -161,7 +175,7 @@ def cookie(name: str) -> str:
 
 
 def set_cookie(name: str, value: str, max_age: int) -> None:
-    secure = "; Secure" if SITE_URL.startswith("https") else ""
+    secure = "; Secure" if getattr(REQ, "https", False) or SITE_URL.startswith("https") else ""
     REQ.out.append(f"{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
 
 
@@ -169,29 +183,41 @@ def student_token() -> str:
     return sign("student:" + campus_code().strip().lower())
 
 
+SESSION_DAYS = 30
+
+
 def session_club(con):
-    """The club whose organiser is logged in on this browser, or None."""
-    raw = cookie("cb_club")
-    if "." not in raw:
+    """The club whose organiser is logged in on this browser, or None. A new password ends every session."""
+    m = re.fullmatch(r"(\d{1,12})\.(\d{1,12})\.([0-9a-f]+)", cookie("cb_club"))
+    if not m or int(m[2]) < time.time():
         return None
-    cid, sig = raw.split(".", 1)
-    if not cid.isdigit():
-        return None
-    club = con.execute("select * from clubs where id=?", (int(cid),)).fetchone()
-    if club and club["pw_hash"] and hmac.compare_digest(sig, sign(f"club:{club['id']}:{club['pw_hash']}")):
+    club = con.execute("select * from clubs where id=?", (int(m[1]),)).fetchone()
+    if club and club["pw_hash"] and club["status"] != "suspended" and hmac.compare_digest(m[3], sign(f"club:{m[1]}:{m[2]}:{club['pw_hash']}")):
         return club
     return None
 
 
+def session_value(club) -> str:
+    until = int(time.time()) + SESSION_DAYS * 86400
+    return f"{club['id']}.{until}." + sign(f"club:{club['id']}:{until}:{club['pw_hash']}")
+
+
 def login_club(club) -> None:
-    cid, pw = club["id"], club["pw_hash"]
-    set_cookie("cb_club", f"{cid}.{sign(f'club:{cid}:{pw}')}", 30 * 86400)
+    set_cookie("cb_club", session_value(club), SESSION_DAYS * 86400)
     set_cookie("cb_student", student_token(), 180 * 86400)   # organisers are students too
     REQ.student_now = True
 
 
+def admin_cookie() -> str:
+    return sign("admin:" + admin_key())
+
+
+def is_admin() -> bool:
+    return hmac.compare_digest(cookie("cb_admin").encode(), admin_cookie().encode())
+
+
 def is_student(con=None) -> bool:
-    if hmac.compare_digest(cookie("cb_student"), student_token()):
+    if hmac.compare_digest(cookie("cb_student").encode(), student_token().encode()):
         return True
     return bool(con is not None and session_club(con))
 
@@ -201,15 +227,50 @@ def student_ok(con, form) -> bool:
     if is_student(con):
         return True
     typed = (form.get("campus_code") or "").strip().lower()
-    if typed and hmac.compare_digest(typed, campus_code().strip().lower()):
+    if typed and too_many("code", 60):
+        return False
+    if typed and hmac.compare_digest(typed.encode(), campus_code().strip().lower().encode()):
         set_cookie("cb_student", student_token(), 180 * 86400)
         REQ.student_now = True
         return True
+    if typed:
+        count_try("code")
     return False
 
 
+def picks(label: str, name: str, options, current: str = "") -> str:
+    """A short list of choices as tap-to-pick pills (plain radio buttons underneath)."""
+    current = current if current in options else options[0]
+    return (f'<fieldset class="field picks"><legend>{label}</legend>' + "".join(
+        f'<label><input type="radio" name="{name}" value="{esc(o)}"{" checked" if o == current else ""}><span>{esc(o)}</span></label>' for o in options) + "</fieldset>")
+
+
+def known_categories(con) -> list:
+    """The usual categories, then any that approved clubs have added themselves."""
+    used = [r[0] for r in con.execute("select distinct category from clubs where status='approved' and role='club' order by category")]
+    return CATEGORIES + [c for c in used if c and c not in CATEGORIES]
+
+
+def category_field(con, current: str = "") -> str:
+    """Pick a category, or write a new one."""
+    options = known_categories(con)
+    if current and current not in options:
+        options.append(current)
+    base = picks("Category", "category", options, current)
+    return base.replace("</fieldset>", '<label class="own"><input type="radio" name="category" value="+own"><span>+ your own</span></label>'
+                        '<input class="own-in" name="category_own" maxlength="24" placeholder="e.g. astronomy" aria-label="Your own category" autocomplete="off"></fieldset>')
+
+
+def read_category(con, form, fallback: str) -> str:
+    """The chosen category. A new one is kept short, lower case and plain."""
+    if form.get("category") == "+own":
+        own = re.sub(r"[^\w &+'-]", "", form.get("category_own", ""))
+        return re.sub(r"\s+", " ", own).strip().lower()[:24].strip() or fallback
+    return form.get("category") if form.get("category") in known_categories(con) else fallback
+
+
 def code_field() -> str:
-    if getattr(REQ, "student_now", False) or hmac.compare_digest(cookie("cb_student"), student_token()) or getattr(REQ, "club_now", False):
+    if getattr(REQ, "student_now", False) or hmac.compare_digest(cookie("cb_student").encode(), student_token().encode()) or getattr(REQ, "club_now", False):
         return ""
     return ('<label class="field"><span>Campus code</span><input name="campus_code" required maxlength="40" autocomplete="off" '
             'placeholder="From the posters or your class group"></label>')
@@ -217,19 +278,30 @@ def code_field() -> str:
 
 CODE_ERR = '<p class="notice err">That campus code is not right. Ask a club or check the posters around campus.</p>'
 
-_fails: dict = {}
+_tries: dict = {}
+_tries_lock = threading.Lock()
 
 
-def too_many_fails(ip: str) -> bool:
-    nowt = time.time()
-    _fails[ip] = [t for t in _fails.get(ip, []) if nowt - t < 600]
-    return len(_fails[ip]) >= 10
+def too_many(what: str, most: int, who: str = "", minutes: int = 10) -> bool:
+    """True when this visitor (or `who`) has used up `most` tries in the last few minutes."""
+    key, since = (what, who or getattr(REQ, "ip", "")), time.time() - minutes * 60
+    with _tries_lock:
+        if len(_tries) > 20_000:                          # never let the list grow without end
+            for k in [k for k, v in _tries.items() if v[-1] < time.time() - 3600]:
+                del _tries[k]
+        return sum(t > since for t in _tries.get(key, ())) >= most
+
+
+def count_try(what: str, who: str = "") -> None:
+    with _tries_lock:
+        _tries[(what, who or getattr(REQ, "ip", ""))] = _tries.get((what, who or getattr(REQ, "ip", "")), [])[-299:] + [time.time()]
 
 
 def init_db() -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     UPLOADS.mkdir(parents=True, exist_ok=True)
     con = connect()
+    con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
     cols = [r[1] for r in con.execute("pragma table_info(events)")]
     if "cover" not in cols:
@@ -237,8 +309,24 @@ def init_db() -> None:
     ccols = [r[1] for r in con.execute("pragma table_info(clubs)")]
     if "cover" not in ccols:
         con.execute("ALTER TABLE clubs ADD COLUMN cover TEXT DEFAULT ''")
+    for table, have in (("events", cols), ("clubs", ccols)):      # uploaded posters: events, and hiring
+        if "poster" not in have:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN poster TEXT DEFAULT ''")
+    if "photos" not in cols:                              # photos added after an event
+        con.execute("ALTER TABLE events ADD COLUMN photos TEXT DEFAULT '[]'")
+    if "role" not in ccols:                               # 'club', or 'events' for people who only post events
+        con.execute("ALTER TABLE clubs ADD COLUMN role TEXT DEFAULT 'club'")
     if "pw_hash" not in ccols:
         con.execute("ALTER TABLE clubs ADD COLUMN pw_hash TEXT DEFAULT ''")
+    for table, have in (("events", cols), ("clubs", ccols)):      # how people sign up, and what they are asked
+        if "signup" not in have:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN signup TEXT DEFAULT ''")
+    for table in ("rsvps", "applications"):
+        if "answers" not in [r[1] for r in con.execute(f"pragma table_info({table})")]:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN answers TEXT DEFAULT '[]'")
+    for col in ("roles", "offers", "recruit_until"):      # the registrations page
+        if col not in ccols:
+            con.execute(f"ALTER TABLE clubs ADD COLUMN {col} TEXT DEFAULT ''")
     con.commit()
     con.close()
 
@@ -275,6 +363,46 @@ def save_upload(files) -> str:
     return f"/uploads/{name}"
 
 
+def drop_upload(url: str) -> None:
+    f = (UPLOADS / (url or "").rsplit("/", 1)[-1]).resolve()
+    if url and f.parent == UPLOADS.resolve() and f.is_file():
+        f.unlink()
+
+
+def set_poster(con, table: str, row, form, files) -> str:
+    """Save, replace or remove the poster of an event or a club. Returns a notice."""
+    assert table in ("events", "clubs")
+    item = (files or {}).get("poster")
+    if item and item[2]:
+        url = save_upload({"cover": item})
+        if not url:
+            return '<p class="notice err">That poster could not be used. Choose a JPG, PNG or WebP under 5 MB.</p>'
+    elif form.get("poster_remove"):
+        url = ""
+    else:
+        return ""
+    old = row["poster"]
+    con.execute(f"update {table} set poster=? where id=?", (url, row["id"]))
+    con.commit()
+    drop_upload(old)
+    return f'<p class="notice ok">Poster {"saved" if url else "removed"}.</p>'
+
+
+def poster_figure(url: str, name: str, cls: str = "") -> str:
+    """An uploaded poster, shown whole. Opens full size on click."""
+    if not url:
+        return ""
+    return (f'<button type="button" class="poster-fig {cls}" data-gallery=\'{esc(json.dumps([url]))}\' aria-label="Open the poster for {esc(name)} full size">'
+            f'<img src="{esc(url)}" alt="Poster for {esc(name)}" loading="lazy" decoding="async"></button>')
+
+
+def poster_field(current: str, label: str, hint: str) -> str:
+    now_ = (f'<span class="poster-now"><img src="{esc(current)}" alt="Current poster"><label class="check"><input type="checkbox" name="poster_remove" value="1"> Remove this poster</label></span>'
+            if current else "")
+    return (f'<label class="field"><span>{label}</span><input name="poster" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>'
+            f'{now_}<p class="muted small">{hint}</p>')
+
+
 def now() -> str:
     return datetime.now().replace(microsecond=0).isoformat()
 
@@ -298,13 +426,20 @@ def token_hash(token: str) -> str:
 
 
 def club_by_slug(con, slug):
-    return con.execute("select * from clubs where slug=? and status='approved'", (slug,)).fetchone()
+    return con.execute("select * from clubs where slug=? and status='approved' and role='club'", (slug,)).fetchone()
 
 
 def club_by_token(con, token):
     if isinstance(token, int):           # logged-in organiser: the club id from the session
         return con.execute("select * from clubs where id=?", (token,)).fetchone()
-    return con.execute("select * from clubs where manage_hash=?", (token_hash(token),)).fetchone()
+    return con.execute("select * from clubs where manage_hash=? and status!='suspended'", (token_hash(token),)).fetchone()
+
+
+def host_link(row, tail: str = "") -> str:
+    """Who runs it: a link for a club, plain text for someone who only posts events."""
+    if row["club_role"] == "events":
+        return esc(row["club_name"])
+    return f'<a href="/c/{esc(row["club_slug"])}" data-bloom>{esc(row["club_name"])}{tail}</a>'
 
 
 def base_url(token) -> str:
@@ -312,7 +447,7 @@ def base_url(token) -> str:
 
 
 def approved_clubs(con):
-    return con.execute("select * from clubs where status='approved' order by name").fetchall()
+    return con.execute("select * from clubs where status='approved' and role='club' order by name").fetchall()
 
 
 def upcoming_events(con, limit=50, since=None):
@@ -327,11 +462,14 @@ def upcoming_events(con, limit=50, since=None):
 
 
 def event_by_id(con, eid):
-    return con.execute(
-        "select e.*, c.name as club_name, c.slug as club_slug, c.accent as club_accent "
-        "from events e join clubs c on c.id=e.club_id where e.id=?",
-        (eid,),
-    ).fetchone()
+    """An event anyone may see: its club is approved, or it belongs to whoever is logged in."""
+    ev = con.execute(
+        "select e.*, c.name as club_name, c.slug as club_slug, c.accent as club_accent, c.role as club_role, c.status as club_status "
+        "from events e join clubs c on c.id=e.club_id where e.id=?", (eid,)).fetchone()
+    if ev and ev["club_status"] != "approved":
+        me = session_club(con)
+        return ev if me and me["id"] == ev["club_id"] else None
+    return ev
 
 
 def parse_dt(value):
@@ -416,6 +554,166 @@ def when_label(starts: str) -> str:
     return "Today" if d == 0 else "Tomorrow" if d == 1 else ""
 
 
+# --------------------------------------------------------------------------
+# sign-ups: on this site with questions the club picks, or a link to its own page
+# --------------------------------------------------------------------------
+# id: (label, type, what to type)
+ASKS = {
+    "year": ("Year", "one", ["1st", "2nd", "3rd", "4th", "PG"]),
+    "course": ("Course or branch", "text", "Computer Science"),
+    "roll": ("Student ID", "text", "Roll number or USN"),
+    "phone": ("Phone", "tel", "+91"),
+    "age": ("Age", "number", ""),
+    "college": ("College", "text", ""),
+    "why": ("Why this club?", "long", ""),
+}
+Q_TYPES = [("text", "Short answer"), ("long", "Long answer"), ("one", "Pick one"), ("many", "Pick any"), ("yes", "Yes or no")]
+MAX_OWN = 8
+
+
+def clean_url(value: str) -> str:
+    """A normal web address, or nothing. Adds https:// when it was left out."""
+    url = clean(value, 400)
+    if url and not re.match(r"[a-z][a-z0-9+.-]*:", url, re.I):
+        url = "https://" + url
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    ok = re.match(r"https?://", url, re.I) and "." in host.strip(".") and not re.search(r"[\s<>\"']", url)
+    return url if ok else ""
+
+
+def link_host(url: str) -> str:
+    host = (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.")
+    return "Google Forms" if host == "forms.gle" or url.startswith("https://docs.google.com/forms") else host
+
+
+def signup_of(row) -> dict:
+    """The saved sign-up settings of an event or a club."""
+    try:
+        cfg = json.loads(row["signup"] or "")
+    except (ValueError, IndexError):
+        cfg = {"asks": {} if "club_id" in row.keys() else {"year": 2, "why": 1}}
+    return {"mode": cfg.get("mode", "site"), "link": cfg.get("link", ""), "asks": cfg.get("asks", {}), "own": cfg.get("own", [])}
+
+
+def read_signup(form) -> tuple:
+    """Settings from the club's form, and what is wrong with them (or nothing)."""
+    cfg = {"mode": "link" if form.get("su_mode") == "link" else "site", "link": clean_url(form.get("su_link", "")), "asks": {}, "own": []}
+    err = ""
+    if cfg["mode"] == "link" and not cfg["link"]:
+        cfg["link"] = clean(form.get("su_link", ""), 400)
+        err = "Paste the full link to your sign-up page, for example https://forms.gle/abc123."
+    for k in ASKS:
+        if form.get("su_ask_" + k) in ("1", "2"):
+            cfg["asks"][k] = int(form["su_ask_" + k])
+    for i in range(MAX_OWN):
+        q = clean(form.get(f"su_q{i}", ""), 120)
+        if not q:
+            continue
+        kind = form.get(f"su_t{i}") if form.get(f"su_t{i}") in dict(Q_TYPES) else "text"
+        opts = list(dict.fromkeys(clean(o, 60) for o in re.split(r"[,\n]", form.get(f"su_o{i}", "")) if o.strip()))[:12]
+        if kind in ("one", "many") and len(opts) < 2:
+            err = err or f"\u201c{q}\u201d needs at least two choices, with a comma between them."
+        cfg["own"].append({"q": q, "type": kind, "options": opts, "must": bool(form.get(f"su_m{i}"))})
+    return cfg, err
+
+
+def signup_editor(cfg: dict, club: bool = False) -> str:
+    """Where a club chooses how people sign up and what to ask them."""
+    link = cfg["mode"] == "link"
+    rows = ""
+    for k, (label, _, _) in ASKS.items():
+        if k == "why" and not club:
+            continue
+        at = cfg["asks"].get(k, 0)
+        rows += f'<fieldset class="su-row"><legend>{label}</legend>' + "".join(
+            f'<label><input type="radio" name="su_ask_{k}" value="{n}"{" checked" if n == at else ""}><span>{w}</span></label>'
+            for n, w in enumerate(("Don\u2019t ask", "Optional", "Required"))) + "</fieldset>"
+    own = ""
+    for i in range(MAX_OWN):
+        q = cfg["own"][i] if i < len(cfg["own"]) else {"q": "", "type": "text", "options": [], "must": False}
+        own += f"""<div class="su-q"{' data-empty' if not q["q"] else ''}>
+        <label class="field su-q-text"><span>Your question {i + 1}</span><input name="su_q{i}" maxlength="120" value="{esc(q['q'])}" placeholder="{'Have you done this before?' if i % 2 else 'What should we call your team?'}"></label>
+        <label class="field"><span>Answer</span><select name="su_t{i}">{''.join(f'<option value="{t}"{" selected" if t == q["type"] else ""}>{w}</option>' for t, w in Q_TYPES)}</select></label>
+        <label class="field su-opts"><span>Choices, with commas between them</span><input name="su_o{i}" maxlength="800" value="{esc(', '.join(q['options']))}" placeholder="Veg, Non-veg, Vegan"></label>
+        <label class="check"><input type="checkbox" name="su_m{i}" value="1"{' checked' if q['must'] else ''}> Required</label>
+      </div>"""
+    return f"""<div class="su">
+    <fieldset class="field picks su-mode"><legend>Where do students {'apply' if club else 'sign up'}?</legend>
+      <label><input type="radio" name="su_mode" value="site"{'' if link else ' checked'}><span>Here on Clubbb</span></label>
+      <label><input type="radio" name="su_mode" value="link"{' checked' if link else ''}><span>On our own page</span></label></fieldset>
+    <div class="su-link"><label class="field"><span>Link to your page or Google Form</span><input name="su_link" type="text" inputmode="url" maxlength="400" value="{esc(cfg['link'])}" placeholder="https://forms.gle/..." autocomplete="off"></label>
+      <p class="muted small">Students get one button that opens this link. Their answers stay on your page, so they will not be listed here.</p></div>
+    <div class="su-site"><p class="su-h">What do you want to know?</p>
+      <p class="muted small">Name and email are always asked.</p>
+      <div class="su-rows">{rows}</div>
+      <p class="su-h">Your own questions</p>
+      <div class="su-own">{own}</div>
+      <button class="btn btn-ghost su-add" type="button" hidden>+ Add a question</button></div>
+  </div>"""
+
+
+def questions(cfg: dict) -> list:
+    """Every extra question to ask: (field name, label, type, options or hint, required)."""
+    out = [("a_" + k, ASKS[k][0], ASKS[k][1], ASKS[k][2], cfg["asks"][k] == 2) for k in ASKS if k != "why" and cfg["asks"].get(k)]
+    out += [(f"q{i}", q["q"], "one" if q["type"] == "yes" else q["type"], ["Yes", "No"] if q["type"] == "yes" else q["options"], q["must"]) for i, q in enumerate(cfg["own"])]
+    if cfg["asks"].get("why"):
+        out.append(("a_why", ASKS["why"][0], "long", "", cfg["asks"]["why"] == 2))
+    return out
+
+
+def ask_fields(cfg: dict, form=None) -> str:
+    """Name, email and the club's questions, keeping what was typed if something was wrong."""
+    f = form or {}
+    v = lambda k: esc(f.get(k, ""))
+    out = (f'<label class="field"><span>Name</span><input name="name" required maxlength="80" autocomplete="name" value="{v("name")}"></label>'
+           f'<label class="field"><span>Email</span><input name="email" type="email" required maxlength="120" autocomplete="email" value="{v("email")}"></label>')
+    for name, label, kind, extra, must in questions(cfg):
+        head = esc(label) + ("" if must else ' <i class="opt">optional</i>')
+        req = " required" if must else ""
+        if kind == "one":
+            out += f'<fieldset class="field picks"><legend>{head}</legend>' + "".join(
+                f'<label><input type="radio" name="{name}" value="{esc(o)}"{req}{" checked" if f.get(name) == o else ""}><span>{esc(o)}</span></label>' for o in extra) + "</fieldset>"
+        elif kind == "many":
+            out += f'<fieldset class="field picks"><legend>{head}</legend>' + "".join(
+                f'<label><input type="checkbox" name="{name}_{j}" value="1"{" checked" if f.get(f"{name}_{j}") else ""}><span>{esc(o)}</span></label>' for j, o in enumerate(extra)) + "</fieldset>"
+        elif kind == "long":
+            out += f'<label class="field"><span>{head}</span><textarea name="{name}" rows="3" maxlength="800"{req}>{v(name)}</textarea></label>'
+        else:
+            hint = f' placeholder="{esc(extra)}"' if extra and isinstance(extra, str) else ""
+            more = {"tel": ' type="tel" autocomplete="tel" maxlength="20"', "number": ' type="number" min="10" max="99"'}.get(kind, ' maxlength="200"')
+            out += f'<label class="field"><span>{head}</span><input name="{name}"{more}{hint}{req} value="{v(name)}"></label>'
+    return out
+
+
+def read_answers(cfg: dict, form) -> tuple:
+    """[[question, answer], ...] as asked at the time, and what is missing (or nothing)."""
+    out = []
+    for name, label, kind, extra, must in questions(cfg):
+        if kind == "many":
+            a = ", ".join(o for j, o in enumerate(extra) if form.get(f"{name}_{j}"))
+        else:
+            a = clean(form.get(name, ""), 800 if kind == "long" else 200)
+        if kind == "one" and a not in extra:
+            a = ""
+        if a and kind == "number" and not (a.isdigit() and 10 <= int(a) <= 99):
+            return [], f"{label} should be a number."
+        if a and kind == "tel" and not re.fullmatch(r"\+?[\d ()-]{7,20}", a):
+            return [], "That phone number does not look right."
+        if must and not a:
+            return [], f"Please answer: {label}"
+        if a:
+            out.append([label, a])
+    return out, ""
+
+
+def out_button(url: str, words: str) -> str:
+    return (f'<div class="form go-out"><a class="btn" href="{esc(url)}" target="_blank" rel="noopener noreferrer">{words}</a>'
+            f'<p class="muted small">Opens {esc(link_host(url))} in a new tab.</p></div>')
+
+
 def rsvp_count(con, eid):
     return con.execute("select count(*) from rsvps where event_id=?", (eid,)).fetchone()[0]
 
@@ -443,19 +741,14 @@ def fmt_dt(value: str, with_time=True) -> str:
 def safe_accent(value: str) -> str:
     return value if re.fullmatch(r"#[0-9a-fA-F]{6}", value or "") else "#8fa68e"
 
-
-# Seasonal looks. One entry per month (Jan..Dec). Each month picks a theme;
-# visitors can still switch in the menu. Rose noir everywhere for now.
-SEASONS = ["rosenoir"] * 12
-THEMES = [("rosenoir", "Rose noir"), ("mono", "Mono")]
-
 # href, label in the row, big word on the stage, script word over it
 MENU = [
     ("/clubs", "Clubs", "Clubs", "find your people"),
     ("/events", "Events", "Events", "what is on"),
+    ("/registrations", "Club registrations", "Join", "who is hiring"),
     ("/register", "How to register", "Register", "start one"),
     ("/contact", "Contact us", "Contact", "say hello"),
-    ("/login", "Club login", "Login", "organisers"),
+    ("/login", "Login", "Login", "clubs and events"),
 ]
 
 
@@ -470,87 +763,163 @@ def layout(title: str, body: str, active: str = "", description: str = "", home:
         f'<span class="m-label">{label}</span><span class="m-sub">{script}</span></a></li>'
         for i, (href, label, word, script) in enumerate(MENU)
     )
-    items = "".join(
-        f'<a href="{href}" data-bloom data-word="{word}" data-script="{script}" style="--i:{i}"{cur(href)}>{label}</a>'
-        for i, (href, label, word, script) in enumerate(MENU)
-    )
-    first = MENU[0]
-    themes = "".join(f'<button type="button" data-theme-set="{k}">{lab}</button>' for k, lab in THEMES)
-    seasons = json.dumps(SEASONS)
     return f"""<!DOCTYPE html>
-<html lang="en" data-theme="rosenoir">
+<html lang="en" data-theme="neon" data-mode="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{esc(title)} · Clubbb</title>
 <meta name="description" content="{esc(description or "Every club on campus, in one place.")}">
-<meta name="theme-color" content="#000000">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:ital,opsz,wght@0,6..96,400;1,6..96,400&family=DM+Mono:wght@400;500&family=JetBrains+Mono:wght@300;400&family=Pinyon+Script&family=Playfair+Display:ital,wght@0,700;1,400&family=Unbounded:wght@400;800&display=swap" rel="stylesheet">
+<meta name="theme-color" content="#0b0b0c">
+<meta name="darkreader-lock">
+<meta name="color-scheme" content="dark light">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/static/fonts/Panchang-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/static/style.css">
-<script>
-window.CLUBBB_SEASONS={seasons};
-(function(){{var t=window.CLUBBB_SEASONS[new Date().getMonth()]||"rosenoir";try{{var s=localStorage.getItem("clubbb-theme");if(s==="signal")s="mono";if(s==="rosenoir"||s==="mono")t=s;}}catch(e){{}}document.documentElement.setAttribute("data-theme",t);
-var p=null;try{{p=localStorage.getItem("clubbb-potato");}}catch(e){{}}
-var n=navigator,c=n.connection||{{}},low=(n.deviceMemory&&n.deviceMemory<=2)||c.saveData||/(^|-)2g$/.test(c.effectiveType||"")||matchMedia("(prefers-reduced-motion: reduce)").matches||(n.hardwareConcurrency&&n.hardwareConcurrency<=2);
-if(p==="on"||(p!=="off"&&low))document.documentElement.setAttribute("data-potato","");}})();
-</script>
+<script src="/static/mode.js"></script>
 </head>
 <body{' data-home' if home else ''}>
-<canvas id="bg" aria-hidden="true"></canvas>
 <header class="top">
   <button class="menu-btn" type="button" aria-expanded="false" aria-controls="menu" aria-label="Open menu"><span class="bars"><span></span><span></span><span></span></span><span class="label">Menu</span></button>
-  <a class="brand" href="/" data-bloom>Clubbb<span class="potato-mark" title="Potato mode"><svg viewBox="0 0 40 28" aria-hidden="true"><path d="M6 15c-2-7 5-12 14-12s16 3 16 10-7 13-17 12S8 22 6 15z"/><circle cx="14" cy="11" r="1.4"/><circle cx="24" cy="9" r="1.2"/><circle cx="29" cy="16" r="1.4"/><circle cx="18" cy="19" r="1.1"/></svg>potato</span></a>
+  <a class="brand" href="/" data-bloom>Clubbb</a>
 </header>
 <nav id="menu" class="menu" aria-hidden="true" inert>
   <ol class="menu-list">{listed}</ol>
-  <div class="menu-mono">
-    <a class="stage" href="{first[0]}" data-bloom tabindex="-1" aria-hidden="true">
-      <span class="stage-word">{first[2]}</span>
-      <span class="stage-script">{first[3]}</span>
-    </a>
-    <div class="menu-row">{items}</div>
-  </div>
   <div class="menu-foot">
-    <div class="themes" role="group" aria-label="Look">{themes}</div>
-    <div class="themes potato-set" role="group" aria-label="Potato mode"><span class="mono">Potato mode</span><button type="button" data-potato-set="auto">Auto</button><button type="button" data-potato-set="on">On</button><button type="button" data-potato-set="off">Off</button></div>
-    <p class="mono">Looks change with the seasons. Pick one to override.</p>
+    <div class="themes modes" role="group" aria-label="Light or dark"><button type="button" data-mode-set="light">Light</button><button type="button" data-mode-set="dark">Dark</button></div>
   </div>
 </nav>
 <main>
 {body}
 </main>
 <footer class="foot mono">
-  <span>Clubbb · student run · not affiliated with any institution<span class="potato-note"> · Potato mode: a lighter, still version for this phone. Switch it in the menu.</span></span>
+  <span>Clubbb · student run · not affiliated with any institution</span>
   <a href="/contact" data-bloom>Contact</a>
 </footer>
-<canvas id="fx" aria-hidden="true"></canvas>
-<canvas id="curtain" aria-hidden="true"></canvas>
-<script src="/static/garden.js"></script>
 <script src="/static/portal.js"></script>
 </body>
 </html>"""
 
 
-def hero(word: str, kicker: str = "", fill: float = 0.34, tall: bool = False, cue: str = "Scroll", script: str = "") -> str:
-    return f"""<section class="intro{' intro-tall' if tall else ''}" data-intro>
+def glitch_title(text: str, cls: str = "") -> str:
+    """A page heading: one line per word, each sliced and echoed. Screen readers get the plain text."""
+    words = (text or "").split() or [""]
+    size = max(len(w) for w in words)
+    lines = "".join(f'<span class="gt-line"><span class="gt-echo">{esc(w)}</span><span class="gt-echo e2">{esc(w)}</span>{glitch(w, "g2")}</span>' for w in words)
+    return f'<h1 class="gt {cls}" style="--len:{size};--rows:{len(words)}"><span class="sr-only">{esc(text)}</span><span class="gt-in" aria-hidden="true">{lines}</span></h1>'
+
+
+def sub_deco() -> str:
+    """Texture, dots and sparkles behind the headings of the inner pages."""
+    spots = [(9, 24, 30), (22, 68, 18), (31, 15, 14), (46, 80, 24), (63, 12, 20), (74, 74, 36), (86, 22, 24), (93, 58, 16), (5, 82, 14), (56, 90, 12)]
+    sparks = "".join(f'<span class="nh-spark" style="left:{x}%;top:{y}%;width:{w}px;animation-delay:-{k * 0.7 % 3.2:.1f}s">{SPARK}</span>' for k, (x, y, w) in enumerate(spots))
+    return f'<div class="neon-hero" aria-hidden="true"><div class="nh-tex"></div><div class="nh-dots d1"></div><div class="nh-dots d2"></div>{sparks}</div>'
+
+
+def melt_deco() -> str:
+    """Behind the headings of the form pages: a melted colour gradient under a warped wire grid."""
+    return '<div class="neon-hero melt" aria-hidden="true"><div class="nh-tex"></div><div class="ml-glow"></div><div class="ml-warp"></div></div>'
+
+
+def hero(word: str, kicker: str = "", fill: float = 0.34, tall: bool = False, cue: str = "Scroll", script: str = "", deco: str = "") -> str:
+    return f"""<section class="intro{' intro-tall' if tall else ''}{' has-deco' if deco else ' has-tex'}" data-intro>
   <div class="intro-stage">
+    {deco or sub_deco()}
     {f'<p class="kicker mono">{esc(kicker)}</p>' if kicker else ''}
-    <h1 class="sr-only">{esc(word)}</h1>
-    <canvas class="hero-garden" data-garden-text="{esc(word)}" data-script="{esc(script)}" data-fill="{fill}" aria-hidden="true"></canvas>
+    {f'<h1 class="sr-only neon-title">{esc(word)}</h1>' if deco else glitch_title(word)}
+    {f'<p class="neon-script" aria-hidden="true">{esc(script)}</p>' if script else ''}
     {f'<p class="cue mono"><span>{cue}</span></p>' if cue else ''}
   </div>
 </section>"""
 
 
+SPARK = '<svg viewBox="0 0 40 40"><path d="M20 0C21 13 27 19 40 20 27 21 21 27 20 40 19 27 13 21 0 20 13 19 19 13 20 0Z"/></svg>'
+
+
+def neon_deco(n_clubs: int, n_open: int) -> str:
+    """Layers for the Neon landing page: texture, chrome object, ring text, sparkles."""
+    ring = "Every club on campus · one portal · find your people · "
+    sparks = "".join(f'<span class="nh-spark s{i}">{SPARK}</span>' for i in range(7))
+    return f"""<div class="neon-hero" aria-hidden="true">
+  <div class="nh-tex"></div>
+  <div class="nh-dots d1"></div><div class="nh-dots d2"></div>
+  <canvas class="nh-gl"></canvas><div class="nh-blob"></div><div class="nh-still"></div>
+  <svg class="nh-ring" viewBox="0 0 400 400"><defs><path id="nh-circle" d="M200 200m-160 0a160 160 0 1 1 320 0a160 160 0 1 1 -320 0"/></defs>
+    <text><textPath href="#nh-circle" textLength="990" lengthAdjust="spacing">{esc(ring * 2)}</textPath></text></svg>
+  {sparks}
+  <span class="nh-meta l mono">Nº{datetime.now():%m} · {datetime.now():%Y}</span>
+  <span class="nh-meta r mono">{n_clubs} clubs · {n_open} recruiting</span>
+</div>"""
+
+
+def glitch(word: str, cls: str) -> str:
+    """A word cut into horizontal slices, each pushed sideways. (from top %, to %, shift in em)"""
+    cuts = [(-20, 19, 0), (19, 31, .09), (31, 46, -.05), (46, 53, .2), (53, 70, 0), (70, 79, -.13), (79, 125, .03)]
+    return f'<span class="gl {cls}" aria-hidden="true">' + "".join(
+        f'<i style="--a:{a}%;--b:{100 - b}%;--x:{x}em;--d:{k}">{esc(word)}</i>' for k, (a, b, x) in enumerate(cuts)) + "</span>"
+
+
+def event_poster(e) -> str:
+    """The next event as a poster. A 6 x 8 grid lies over the art; some cells show the wrong piece of it,
+    zoomed or recoloured. Hover or focus puts every cell back."""
+    a, b = event_span(e["starts_at"], e["ends_at"])
+    day, mon = (f"{a:%d}", f"{a:%b}") if a else ("··", "")
+    art = e["poster"] or e["cover"]
+    cover = f'<image href="{esc(art)}" width="600" height="{800 if e["poster"] else 640}" preserveAspectRatio="xMidYMid {"meet" if e["poster"] else "slice"}"/>' if art else ""
+    high = 800 if e["poster"] else 640          # an uploaded poster gets a taller frame, so it is shown whole
+    # column, row, columns wide, shift x, shift y, zoom, palette
+    cells = [(0, 1, 2, 70, 0, 1, 0), (3, 0, 1, -90, 60, 1, 1), (5, 1, 1, -60, 40, 2, 2), (2, 2, 1, 40, -50, 1, 1), (4, 2, 2, -80, 0, 1, 0),
+             (0, 3, 1, 130, 20, 3, 3), (3, 3, 2, 50, 10, 1, 2), (1, 4, 1, 60, 0, 1, 1), (2, 4, 1, 0, 0, 4, 0), (5, 4, 1, -150, -30, 1, 3),
+             (0, 5, 3, -45, 0, 1, 0), (4, 5, 1, 40, -90, 2, 1), (3, 6, 1, -30, -110, 1, 2), (5, 6, 1, -210, -60, 1, 1), (1, 6, 1, 90, -80, 3, 3), (2, 7, 2, 20, -190, 1, 0)]
+    if e["poster"]:                              # shift pieces of the poster itself, no recolouring
+        cells = [(c, r_, w, dx, dy // 2, min(z, 2), 0) for c, r_, w, dx, dy, z, _ in cells] + [(0, 8, 2, 60, -40, 1, 0), (4, 9, 2, -70, -30, 1, 0)]
+    grid = "".join(
+        f'<svg class="gc p{p}" style="--d:{k * 7 % 16}" x="{c * 100}" y="{r * 80}" width="{w * 100}" height="80" '
+        f'viewBox="{c * 100 + dx} {r * 80 + dy} {w * 100 / z:g} {80 / z:g}"><use href="#ev-art"/></svg>'
+        for k, (c, r, w, dx, dy, z, p) in enumerate(cells))
+    lines = "".join(f"M{x * 100} 0V{high}" for x in range(1, 6)) + "".join(f"M0 {y * 80}H600" for y in range(1, high // 80))
+    date = "" if art else f"""<text class="ev-mon" x="300" y="180" text-anchor="middle">{mon}</text>
+    <text class="ev-day" x="300" y="540" text-anchor="middle" textLength="540" lengthAdjust="spacingAndGlyphs">{day}</text>"""
+    when = f"{a:%a %d %b · %H:%M}–{b:%H:%M}" if a else ""
+    return f"""<a class="ev-poster{' has-poster' if e["poster"] else ''}" href="/e/{e['id']}" data-bloom>
+  <svg class="ev-grid" viewBox="0 0 600 {high}" aria-hidden="true"><defs><g id="ev-art">
+    <rect class="ev-bg" x="-300" y="-300" width="1200" height="1300"/>{cover}{date}</g></defs>
+    <use href="#ev-art"/>{grid}<path class="ev-lines" d="{lines}"/></svg>
+  <span class="ev-copy"><span class="mono">Next up · {esc(e['kind'])}</span><strong>{esc(e['title'])}</strong>
+    <span class="ev-by">{esc(e['club_name'])}, {esc(e['venue'] or 'venue to be announced')}</span>
+    <span class="ev-foot mono"><span>{when}</span><span>Save a seat →</span></span></span>
+</a>"""
+
+
+def interlude(event) -> str:
+    """Neon home page: upright poster type beside the next event."""
+    echo = "".join(f'<span style="--e:{k}">People</span>' for k in range(1, 5))
+    # sparkles carried over from the landing: (left %, top %, size px), fewer and fainter further down
+    trail = [(12, 2, 30), (31, 4, 14), (52, 1.5, 22), (71, 4, 40), (90, 2, 16), (22, 8, 20), (44, 9, 34), (63, 8, 12), (84, 10, 24),
+             (7, 14, 16), (36, 16, 26), (57, 15, 30), (94, 17, 18), (3, 23, 24), (47, 22, 16), (58, 26, 34), (96, 27, 26), (32, 30, 20),
+             (53, 34, 22), (4, 36, 14), (92, 38, 30), (41, 42, 28), (61, 44, 14), (14, 48, 32), (78, 49, 22), (34, 53, 16), (55, 56, 30),
+             (90, 58, 18), (8, 61, 22), (68, 63, 26), (43, 67, 14), (85, 71, 24), (24, 73, 18), (60, 77, 16), (76, 82, 14), (38, 86, 12)]
+    sparks = "".join(f'<span class="nh-spark" style="left:{x}%;top:{y}%;width:{w}px;animation-delay:-{k * 0.7 % 3.2:.1f}s">{SPARK}</span>'
+                     for k, (x, y, w) in enumerate(trail))
+    return f"""<section class="interlude">
+  <div class="il-sparks" aria-hidden="true">{sparks}</div>
+  <p class="sr-only">Find your people. Make some noise.</p>
+  <div class="il-poster">
+    <div class="il-tilt" aria-hidden="true">{glitch("Find your", "g1")}<div class="il-people"><div class="il-echo">{echo}</div>{glitch("People", "g2")}</div></div>
+    <svg class="il-wave" aria-hidden="true" viewBox="0 0 300 1300"><path id="il-path" d="M70 10C290 230 250 420 120 640S20 1030 190 1290" fill="none"/>
+      <text><textPath href="#il-path" startOffset="1%" textLength="1310" lengthAdjust="spacingAndGlyphs">Make&#160; some&#160; noise</textPath></text></svg>
+    {event_poster(event) if event else '<span class="il-side">every club on campus, one portal</span>'}
+  </div>
+</section>"""
+
+
 def page_hero(word: str, kicker: str = "", script: str = "") -> str:
-    """Short garden heading for inner pages (no scroll stage)."""
+    """Short heading for inner pages (no scroll stage)."""
     return f"""<section class="page-hero">
+  {melt_deco()}
   {f'<p class="kicker mono">{esc(kicker)}</p>' if kicker else ''}
-  <h1 class="sr-only">{esc(word)}</h1>
-  <canvas class="hero-garden" data-garden-text="{esc(word)}" data-script="{esc(script)}" data-fill="0.42" aria-hidden="true"></canvas>
+  {glitch_title(word, "gt-page")}
+  {f'<p class="neon-script" aria-hidden="true">{esc(script)}</p>' if script else ''}
 </section>"""
 
 
@@ -560,7 +929,7 @@ PLACES = ["1st", "2nd", "3rd"]
 
 def hl_rows(con, where: str, args=()):
     return con.execute(
-        "select h.*, c.name as club_name, c.slug as club_slug, c.accent as club_accent, e.starts_at as event_start "
+        "select h.*, c.name as club_name, c.slug as club_slug, c.accent as club_accent, c.role as club_role, e.starts_at as event_start "
         "from highlights h join clubs c on c.id=h.club_id left join events e on e.id=h.event_id "
         f"where {where} order by h.created_at desc", args).fetchall()
 
@@ -575,10 +944,10 @@ def hl_card(h, show_club=True, i=0) -> str:
                f'<img src="{esc(photos[0])}" alt="" loading="lazy">{more}</button>')
     else:
         top = next((w["place"] for w in winners if w["place"] in PLACES), "")
-        vis = f'<span class="hl-photo hl-empty"><canvas data-card-text="{top or "Wow"}" aria-hidden="true"></canvas></span>'
+        vis = f'<span class="hl-photo hl-empty">{esc(top or "Wow")}</span>'
     wl = "".join(f'<li><span class="mono">{esc(w["place"])}</span>{esc(w["name"])}</li>' for w in winners[:6])
-    kind = "Outside event" if h["kind"] == "outside" else "Club event"
-    by = f'<a href="/c/{esc(h["club_slug"])}" data-bloom>{esc(h["club_name"])}</a>' if show_club else ""
+    kind = {"outside": "Outside event", "memory": "Memory"}.get(h["kind"], "Club event")
+    by = host_link(h) if show_club else ""
     return f"""<article class="hl" data-reveal style="--club:{safe_accent(h['club_accent'])};--i:{i}">
   {vis}
   <div class="hl-body">
@@ -594,7 +963,7 @@ def moments_section(rows, title="Moments", sub="", show_club=True) -> str:
     if not rows:
         return ""
     return f"""<section class="moments" id="moments" data-branch data-label="{esc(title)}">
-  <div class="moments-head" data-reveal><h2>{esc(title)}</h2><p class="mono">{esc(sub)}</p></div>
+  <div class="moments-head" data-reveal><h2>{glitch(title, "g2")}<span class="sr-only">{esc(title)}</span></h2><p>{esc(sub)}</p></div>
   <div class="moments-row">{''.join(hl_card(h, show_club, i) for i, h in enumerate(rows))}</div>
 </section>"""
 
@@ -610,8 +979,8 @@ def excerpt(text: str, n: int = 150) -> str:
 
 
 def card_reveal(cover: str, lines: list, desc: str) -> str:
-    """The panel that slides up on hover: details over the photo, or over a bed of roses."""
-    pic = '<span class="reveal-shade"></span>' if cover else '<canvas class="reveal-field" aria-hidden="true"></canvas>'
+    """The panel that slides up on hover: details over the photo or the card."""
+    pic = '<span class="reveal-shade"></span>' if cover else ''
     meta = "".join(f'<span class="mono">{l}</span>' for l in lines if l)
     return f'<span class="card-reveal">{pic}<span class="reveal-text">{meta}<span class="reveal-desc">{esc(desc)}</span><span class="reveal-go mono">Open →</span></span></span>'
 
@@ -622,7 +991,7 @@ def club_card3d(c, n_events: int = 0) -> str:
     lines = [esc(c["category"]), f"{n_events} upcoming event{'s' if n_events != 1 else ''}" if n_events else "",
              "Taking applications" if c["join_open"] else ""]
     return f"""<a class="card3d{' has-img' if cover else ''}" href="/c/{esc(c['slug'])}" data-bloom style="--club:{safe_accent(c['accent'])}">
-  <span class="card-vis" data-initials="{esc(initials(c['name']))}">{f'<img class="card-img" src="{esc(cover)}" alt="" loading="lazy" decoding="async">' if cover else f'<canvas data-card-text="{esc(initials(c['name']))}" aria-hidden="true"></canvas>'}
+  <span class="card-vis" data-initials="{esc(initials(c['name']))}">{f'<img class="card-img" src="{esc(cover)}" alt="" loading="lazy" decoding="async">' if cover else f''}
   {card_reveal(cover, lines, excerpt(c['about']) or c['tagline'])}</span>
   <span class="card-copy">
     <span class="card-kick mono">Club · {esc(c['category'])}</span>
@@ -644,9 +1013,9 @@ def event_card3d(e) -> str:
     going = e["going"] if "going" in e.keys() else 0
     lines = [when, esc(e["venue"] or "Venue to be announced"),
              f"{going} going" + (f" of {e['capacity']}" if e["capacity"] else "") if going or e["capacity"] else ""]
-    cover = e["cover"] or ""
+    cover = e["cover"] or e["poster"] or ""
     return f"""<a class="card3d{' has-img' if cover else ''}" href="/e/{e['id']}" data-bloom style="--club:{safe_accent(e['club_accent'])}">
-  <span class="card-vis" data-initials="{day}">{f'<img class="card-img" src="{esc(cover)}" alt="" loading="lazy" decoding="async">' if cover else f'<canvas data-card-text="{day}" aria-hidden="true"></canvas>'}<span class="card-date mono">{esc(mon)}</span>{f'<span class="card-soon mono">{soon}</span>' if soon else ''}
+  <span class="card-vis" data-initials="{day}">{f'<img class="card-img" src="{esc(cover)}" alt="" loading="lazy" decoding="async">' if cover else f''}<span class="card-date mono">{esc(mon)}</span>{f'<span class="card-soon mono">{soon}</span>' if soon else ''}
   {card_reveal(cover, lines, excerpt(e["description"]))}</span>
   <span class="card-copy">
     <span class="card-kick mono">Event · {esc(e['kind'])}</span>
@@ -680,7 +1049,8 @@ def page_home(con):
         if i < len(events[:8]):
             mixed.append(event_card3d(events[i]))
     body = f"""
-{hero("Welcome", "Clubbb · the campus portal", 0.36, tall=True, script="to the portal")}
+{hero("Welcome", "Clubbb · the campus portal", 0.36, tall=True, script="to the portal", deco=neon_deco(len(clubs), sum(1 for c in clubs if c["join_open"])))}
+{interlude(events[0] if events else None)}
 {spiral(mixed, "Clubs & Events", "Nothing here yet. Register the first club.")}
 {moments_section(hl_rows(con, "h.home_until >= ? and c.status='approved'", (now(),))[:12], "Moments", "Winners and memories from the last two weeks")}
 <section class="doors" data-branch data-label="Enter">
@@ -701,22 +1071,142 @@ def page_home(con):
     return 200, layout("Welcome", body, "", home=True)
 
 
+def club_history(con, c, limit: int = 6) -> list:
+    """What the club has done, newest first: past events and outside results, with who won."""
+    nowiso = datetime.now().strftime("%Y-%m-%dT%H:%M")
+    hls = con.execute("select * from highlights where club_id=?", (c["id"],)).fetchall()
+    podium = lambda h: [w for w in json.loads(h["winners"] or "[]") if w.get("place") in PLACES]
+    wins = {}
+    for h in hls:
+        if h["event_id"]:
+            wins.setdefault(h["event_id"], []).extend(podium(h))
+    items = [(e["starts_at"], f'<a href="/e/{e["id"]}" data-bloom>{esc(e["title"])}</a>', wins.get(e["id"], []))
+             for e in con.execute("select id, title, starts_at from events where club_id=? and starts_at<?", (c["id"], nowiso))]
+    items += [(h["created_at"], esc(h["title"]), podium(h)) for h in hls if not h["event_id"]]
+    return sorted(items, key=lambda x: x[0], reverse=True)[:limit]
+
+
+def club_poster(c, n: int) -> str:
+    """A poster drawn from the club's own name, category and tagline."""
+    k = n % 5 + 1
+    return f"""<div class="reg-poster cp n{k}" aria-hidden="true" style="--len:{longest(c['name'])}">
+    <span class="rp-top mono"><span>{esc(c['category'])}</span><span>Clubbb {(c['created_at'] or '')[:4]}</span></span>
+    <span class="rp-mark">{f"<i>{esc(c['name'][:1])}</i>" * 4}</span>
+    <strong>{esc(c['name'])}</strong><span class="rp-tag">{esc(c['tagline'] or '')}</span></div>"""
+
+
+def club_photos(con, c) -> list:
+    """Every photo the club has shared, newest first."""
+    out = []
+    for row in con.execute("select photos, created_at as t from highlights where club_id=? union all "
+                           "select photos, starts_at from events where club_id=? order by t desc", (c["id"], c["id"])):
+        out += [u for u in json.loads(row["photos"] or "[]") if u not in out]
+    return out
+
+
+def club_story(con, c, n: int = 0, full: bool = False, links: str = "") -> str:
+    """What a club is about, and its history."""
+    slug = esc(c["slug"])
+    since = parse_dt(c["created_at"]) or datetime.now()
+    if full:
+        photos = club_photos(con, c)
+        past = [e for e in past_events(con, 40, c["id"])]
+        extra = con.execute("select * from highlights where club_id=? and kind='outside'", (c["id"],)).fetchall()
+        rows = [(e["starts_at"], past_row(e, False)) for e in past]
+        for h in extra:
+            d = parse_dt(h["created_at"]) or datetime.now()
+            won = "".join(f'<li><b>{esc(w["place"])}</b> {esc(w["name"])}</li>' for w in json.loads(h["winners"] or "[]"))
+            rows.append((h["created_at"], f'''<li class="pe" data-reveal><time class="pe-date"><b>{d:%d}</b><span>{d:%b %Y}</span></time>
+  <div class="pe-main"><h3 style="--len:{longest(h['title'])}">{esc(h['title'])}</h3><p class="pe-by">Outside event</p></div>
+  <div class="pe-more"><p>{esc(h['caption'])}</p>{f'<ol class="pe-won">{won}</ol>' if won else ''}</div>{photo_strip(json.loads(h['photos'] or '[]'), h['title'], 5)}</li>'''))
+        rows.sort(key=lambda x: x[0], reverse=True)
+        return f"""<article class="tale" style="--hot:var(--n{n % 5 + 1})">
+  <div class="tale-side" data-reveal>{club_poster(c, n)}</div>
+  <div class="tale-text" data-reveal><p class="tale-tag">{esc(c["tagline"] or "")}</p><div class="tale-body">{paragraphs(c["about"])}</div>{f'<p class="tale-links">{links}</p>' if links else ''}</div>
+  {f'<div class="tale-photos" data-reveal>{photo_strip(photos, c["name"], 8)}</div>' if photos else ''}
+</article>
+<section class="past tale-past" id="history"><div class="moments-head" data-reveal><h2>{glitch("History", "g2")}<span class="sr-only">History</span></h2><p>{len(rows)} event{'s' if len(rows) != 1 else ''} so far</p></div>
+  <ol class="pe-list">{''.join(r for _, r in rows)}<li class="pe pe-start" data-reveal><time class="pe-date"><b>{since:%d}</b><span>{since:%b %Y}</span></time><div class="pe-main"><h3>Joined Clubbb</h3></div></li></ol></section>"""
+    rows = ""
+    for when, title, won in club_history(con, c, 3):
+        win = f'<span class="st-win">{esc(won[0]["place"])} · {esc(won[0]["name"])}</span>' if won else ""
+        rows += f'<li><time class="mono">{fmt_dt(when, with_time=False)}</time><span>{title}{win}</span></li>'
+    rows += f'<li class="st-start"><time class="mono">{since:%a %d %b %Y}</time><span>Joined Clubbb</span></li>'
+    return f"""<article class="story" style="--hot:var(--n{n % 5 + 1})" data-reveal>
+  <a class="st-poster" href="/c/{slug}" data-bloom tabindex="-1" aria-hidden="true">{club_poster(c, n)}</a>
+  <div class="st-about"><h3 class="st-name" style="--len:{longest(c['name'])}"><a href="/c/{slug}" data-bloom>{esc(c["name"])}</a></h3><p class="st-tag">{esc(c["tagline"] or "")}</p>
+    <div class="st-text"><p>{esc(excerpt(c["about"], 260))}</p></div>
+    <p class="st-more"><a href="/c/{slug}" data-bloom>Club page →</a>{f'<a href="/c/{slug}#join" data-bloom>Join →</a>' if c["join_open"] else ""}</p>
+    {photo_strip(club_photos(con, c), c["name"], 4)}
+    <div class="st-past"><h4>History</h4><ol>{rows}</ol></div></div>
+</article>"""
+
+
 def page_clubs(con, query):
     clubs = approved_clubs(con)
     counts = club_event_counts(con)
     body = hero("Clubs", "", 0.4, script="find your people") + spiral([club_card3d(c, counts.get(c["id"], 0)) for c in clubs], "Clubs", "No clubs yet.")
+    if clubs:
+        stories = "".join(club_story(con, c, c["id"] - 1) for c in clubs)
+        body += f"""<section class="stories" id="stories"><div class="moments-head" data-reveal><h2>{glitch("Stories", "g2")}<span class="sr-only">Stories</span></h2><p>What each club is about, and what it has done.</p></div>{stories}</section>"""
+        body += moments_section(hl_rows(con, "c.status='approved'")[:24], "Memories", "Past events, winners and photos from every club")
     return 200, layout("Clubs", body, "clubs")
+
+
+def past_events(con, limit=40, club_id=None):
+    """Finished events, newest first, each with what the club shared about it afterwards."""
+    return con.execute(
+        "select e.*, c.name as club_name, c.slug as club_slug, c.role as club_role, "
+        "(select h.photos from highlights h where h.event_id=e.id and h.photos!='[]' order by h.id desc limit 1) as shared, "
+        "(select h.winners from highlights h where h.event_id=e.id order by h.id desc limit 1) as winners "
+        "from events e join clubs c on c.id=e.club_id "
+        "where e.starts_at < ? and c.status='approved' and (? is null or c.id=?) order by e.starts_at desc limit ?",
+        (datetime.now().strftime("%Y-%m-%dT%H:%M"), club_id, club_id, limit)).fetchall()
+
+
+def past_row(e, show_club: bool = True) -> str:
+    a, b = event_span(e["starts_at"], e["ends_at"])
+    photos = json.loads(e["photos"] or "[]") + json.loads(e["shared"] or "[]")
+    pic = e["poster"] or e["cover"]
+    won = "".join(f'<li><b>{esc(w["place"])}</b> {esc(w["name"])}</li>' for w in json.loads(e["winners"] or "[]") if w.get("place") in PLACES)
+    where = ", ".join(x for x in (esc(e["venue"]), f"{a:%H:%M} to {b:%H:%M}" if a and e["ends_at"] else "") if x)
+    return f"""<li class="pe{' has-pic' if pic and not photos else ''}" data-reveal>
+  <time class="pe-date" datetime="{esc(e['starts_at'])}"><b>{f"{a:%d}" if a else "··"}</b><span>{f"{a:%b %Y}" if a else ""}</span></time>
+  <div class="pe-main"><h3 style="--len:{longest(e['title'])}"><a href="/e/{e['id']}" data-bloom>{esc(e['title'])}</a></h3>
+    <p class="pe-by">{host_link(e) + ", " if show_club else ""}{esc(e['kind'])}</p></div>
+  <div class="pe-more"><p>{esc(excerpt(e['description'], 180))}</p>{f'<p class="pe-where">{where}</p>' if where else ''}{f'<ol class="pe-won">{won}</ol>' if won else ''}</div>
+  {f'<img class="pe-pic" src="{esc(pic)}" alt="" loading="lazy" decoding="async">' if pic and not photos else ''}
+  {photo_strip(photos, e["title"], 5)}
+</li>"""
+
+
+def photo_strip(photos: list, title: str, show: int = 12) -> str:
+    """Photos in a row. Any of them opens the full set, starting from the one picked."""
+    if not photos:
+        return ""
+    out = []
+    for i, url in enumerate(photos[:show]):
+        more = f'<span class="ph-more">+{len(photos) - show}</span>' if i == show - 1 and len(photos) > show else ""
+        out.append(f'<button type="button" data-gallery=\'{esc(json.dumps(photos[i:] + photos[:i]))}\' aria-label="Open photo {i + 1} from {esc(title)}">'
+                   f'<img src="{esc(url)}" alt="" loading="lazy" decoding="async">{more}</button>')
+    return f'<div class="ph-strip">{"".join(out)}</div>'
+
 
 
 def page_events(con, query):
     events = upcoming_events(con, 60)
     body = (hero("Events", "", 0.4, script="what is on")
             + spiral([event_card3d(e) for e in events], "Events", "No upcoming events.")
-            + '<p class="after mono" data-reveal><a href="/calendar.ics">Subscribe to the calendar (.ics)</a></p>')
+            + '<p class="after mono" data-reveal><a href="/organise" data-bloom>Post your own event →</a> <a href="/calendar.ics">Subscribe to the calendar (.ics)</a></p>')
+    past = past_events(con)
+    if past:
+        body += f"""<section class="past" id="past"><div class="moments-head" data-reveal><h2>{glitch("Past", "g2")}<span class="sr-only">Past events</span></h2><p>What already happened, newest first</p></div>
+  <ol class="pe-list">{''.join(past_row(e) for e in past)}</ol></section>"""
+    body += moments_section(hl_rows(con, "c.status='approved'")[:24], "Memories", "Winners and photos from every club")
     return 200, layout("Events", body, "events")
 
 
-def page_club(con, slug, notice=""):
+def page_club(con, slug, notice="", mem_error="", draft=None, form=None, done=False):
     club = club_by_slug(con, slug)
     if not club:
         return 404, layout("Not found", page_hero("Not found") + '<p class="after mono">This club does not exist or is awaiting approval.</p>')
@@ -736,49 +1226,81 @@ def page_club(con, slug, notice=""):
         links.append(f'<a href="mailto:{esc(club["email"])}">Email</a>')
     join = ""
     if club["join_open"]:
-        join = f"""
-<details class="sheet" id="join" data-reveal data-branch data-label="Join"{' open' if notice else ''}>
-  <summary class="mono">Apply to join →</summary>
-  {notice}
-  <form class="form" method="post" action="/c/{esc(club['slug'])}/apply">
-    <label class="field"><span>Name</span><input name="name" required maxlength="80" autocomplete="name"></label>
-    <label class="field"><span>Email</span><input name="email" type="email" required maxlength="120" autocomplete="email"></label>
-    <label class="field"><span>Year</span><select name="year"><option>1st</option><option>2nd</option><option>3rd</option><option>4th</option></select></label>
-    <label class="field"><span>Why this club?</span><textarea name="message" rows="3" maxlength="800"></textarea></label>
+        su = signup_of(club)
+        poster = f'<div class="join-poster" data-reveal>{poster_figure(club["poster"], club["name"])}</div>' if club["poster"] else ""
+        word = f'<span class="sr-only">Apply to join</span><span class="jb-word" aria-hidden="true">{glitch("Apply", "g2")} {glitch("to join", "g2")}</span>'
+        if su["mode"] == "link":
+            join = f"""{poster}
+<div class="sheet join-big" id="join" data-reveal data-branch data-label="Join">
+  <a class="jb-out" href="{esc(su['link'])}" target="_blank" rel="noopener noreferrer">{word}<span class="jb-host">Opens {esc(link_host(su['link']))}</span></a>
+</div>"""
+        else:
+            fields = "" if done else f"""<form class="form" method="post" action="/c/{esc(club['slug'])}/apply#join">
+    {ask_fields(su, form)}
     {code_field()}
     <button class="btn" type="submit">Send application</button>
-  </form>
+  </form>"""
+            join = f"""{poster}
+<details class="sheet join-big" id="join" data-reveal data-branch data-label="Join"{' open' if notice else ''}>
+  <summary>{word}</summary>
+  {notice}
+  {fields}
 </details>"""
+    rows = hl_rows(con, "h.club_id=? and h.kind in ('event','memory')", (club["id"],))
+    me = session_club(con)
+    if me and me["id"] == club["id"]:
+        d = lambda x: esc((draft or {}).get(x, ""))
+        add = f"""<details class="mem-add" id="add-memory"{' open' if mem_error else ''}><summary>Add a memory</summary>
+    {mem_error}
+    <form class="form" method="post" action="/club/memory" enctype="multipart/form-data">
+      <div class="grid two">
+        <label class="field"><span>What was it?</span><input name="title" required maxlength="120" value="{d('title')}" placeholder="Sunday run, week one"></label>
+        <label class="field"><span>When</span><input name="day" type="date" required max="{datetime.now():%Y-%m-%d}" value="{d('day') or format(datetime.now(), '%Y-%m-%d')}"></label>
+      </div>
+      <label class="field"><span>Photos (up to 8)</span><input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple data-shrink></label>
+      <label class="field"><span>A line or two about it</span><textarea name="caption" rows="2" maxlength="300">{d('caption')}</textarea></label>
+      <button class="btn" type="submit">Add memory</button>
+    </form>
+    <p class="mem-note">To remove one, use <a href="/club#highlights">your dashboard</a>.</p></details>"""
+    else:
+        add = '<p class="mem-note">Run this club? <a href="/login" data-bloom>Log in</a> to add memories and photos.</p>'
+    cards = (f'<div class="moments-row">{"".join(hl_card(h, False, i) for i, h in enumerate(rows))}</div>' if rows
+             else '<p class="mem-empty">No memories here yet. The first one is waiting to happen.</p>')
+    memories = f"""<section class="moments" id="memories"><div class="moments-head" data-reveal><h2>{glitch("Memories", "g2")}<span class="sr-only">Memories</span></h2><p>Photos, winners and good days</p></div>
+  {cards}<div class="mem-foot">{add}</div></section>"""
     body = f"""
 <div style="--club:{safe_accent(club['accent'])}">
 {hero(club['name'], club['category'], 0.36, cue="")}
 {f'<figure class="cover-wide" data-reveal><img src="{esc(club["cover"])}" alt="" decoding="async"></figure>' if club['cover'] else ''}
-<section class="club-info" data-reveal data-branch data-label="About">
-  <p class="club-tag">{esc(club['tagline'] or '')}</p>
-
-  <div class="prose">{paragraphs(club['about'])}</div>
-  <p class="links mono">{' · '.join(links)}</p>
-</section>
+<section class="stories is-single">{club_story(con, club, club["id"] - 1, full=True, links=" · ".join(links))}</section>
 {spiral([event_card3d(e) for e in events], "Events", "No upcoming events from this club.") if events else ''}
-{moments_section(hl_rows(con, "h.club_id=? and h.kind='event'", (club["id"],)), "Memories", "Past events and their winners", show_club=False)}
+{memories}
 {join}
 </div>"""
     return 200, layout(club["name"], body, "clubs", description=club["tagline"] or "")
 
 
-def page_event(con, eid, notice=""):
+def page_event(con, eid, notice="", draft=None, done=False):
     ev = event_by_id(con, eid)
     if not ev or ev["club_name"] is None:
         return 404, layout("Not found", page_hero("Not found"))
     count = rsvp_count(con, eid)
     cap = ev["capacity"] or 0
-    capacity_line = f"{count}/{cap} seats" if cap else f"{count} going"
+    su = signup_of(ev)
+    away = su["mode"] == "link"
+    capacity_line = (f"{cap} seats" if cap else "") if away else f"{count}/{cap} seats" if cap else f"{count} going"
     full = bool(cap and count >= cap)
     ends = (' – ' + fmt_dt(ev['ends_at'])[-5:]) if ev['ends_at'] and ev['ends_at'] != ev['starts_at'] else ''
-    form = '<p class="notice">This event is full.</p>' if full else f'''
-  <form class="form" method="post" action="/e/{eid}/rsvp">
-    <label class="field"><span>Name</span><input name="name" required maxlength="80" autocomplete="name"></label>
-    <label class="field"><span>Email</span><input name="email" type="email" required maxlength="120" autocomplete="email"></label>
+    if away:
+        form = out_button(su["link"], "Save my seat")
+    elif done:
+        form = ""
+    elif full:
+        form = '<p class="notice">This event is full.</p>'
+    else:
+        form = f'''
+  <form class="form" method="post" action="/e/{eid}/rsvp#seat">
+    {ask_fields(su, draft)}
     {code_field()}
     <button class="btn" type="submit">Save my seat</button>
   </form>'''
@@ -811,43 +1333,128 @@ def page_event(con, eid, notice=""):
 <div style="--club:{safe_accent(ev['club_accent'])}">
 {page_hero(ev['title'], ev['kind'])}
 {f'<figure class="cover-wide" data-reveal><img src="{esc(ev["cover"])}" alt="" decoding="async"></figure>' if ev['cover'] else ''}
+{'<div class="with-poster">' + poster_figure(ev["poster"], ev["title"]) if ev["poster"] else ''}
 <section class="club-info" data-reveal data-branch data-label="Details">
-  <p class="meta mono">{fmt_dt(ev['starts_at'])}{ends} · {esc(ev['venue'] or 'Venue TBA')} · {capacity_line}</p>
-  <p class="mono"><a href="/c/{esc(ev['club_slug'])}" data-bloom>{esc(ev['club_name'])} →</a></p>
+  <p class="meta mono">{fmt_dt(ev['starts_at'])}{ends} · {esc(ev['venue'] or 'Venue TBA')}{' · ' + capacity_line if capacity_line else ''}</p>
+  <p class="mono">{host_link(ev, " →")}</p>
 
   <div class="prose">{paragraphs(ev['description'])}</div>
-  {f'<p class="mono"><a href="{esc(ev["link"])}" rel="noopener">External registration →</a></p>' if ev['link'] else ''}
 </section>
+{'</div>' if ev["poster"] else ''}
+{f'<section class="ev-photos" data-reveal><h2>Photos</h2>{photo_strip(json.loads(ev["photos"] or "[]"), ev["title"], 24)}</section>' if json.loads(ev["photos"] or "[]") else ''}
 {moments_section(hl_rows(con, "h.event_id=?", (eid,)), "Moments", "From this event", show_club=False)}
 {also}
-<section class="sheet open" id="rsvp" data-reveal data-branch data-label="RSVP">
-  <p class="mono sheet-h">RSVP</p>
+{f'''<section class="sheet open" id="seat" data-reveal data-branch data-label="Save my seat">
   {notice}{form}
-</section>
+</section>''' if (event_span(ev["starts_at"], ev["ends_at"])[1] or datetime.max) > datetime.now() else ""}
 {remind}
 </div>"""
     return 200, layout(ev["title"], body, "events")
 
 
+def lines_of(text: str, limit: int = 8) -> list:
+    return [l.strip(" -•·\t") for l in (text or "").splitlines() if l.strip(" -•·\t")][:limit]
+
+
+def longest(name: str) -> int:
+    return max([len(w) for w in name.split()] or [1])
+
+
+def rec_block(con, c, n: int) -> str:
+    """One club on the registrations page, set like a poster: name, roles, perks, past."""
+    keys = c.keys()
+    nowiso = datetime.now().strftime("%Y-%m-%dT%H:%M")
+    roles = lines_of(c["roles"] if "roles" in keys else "") or ["New members, any year, any branch"]
+    offers = lines_of(c["offers"] if "offers" in keys else "")
+    past = con.execute("select id, title, kind, starts_at from events where club_id=? and starts_at<? order by starts_at desc limit 4",
+                       (c["id"], nowiso)).fetchall()
+    n_past = con.execute("select count(*) from events where club_id=? and starts_at<?", (c["id"], nowiso)).fetchone()[0]
+    n_next = con.execute("select count(*) from events where club_id=? and starts_at>=?", (c["id"], nowiso)).fetchone()[0]
+    hls = con.execute("select title, winners, kind from highlights where club_id=? order by created_at desc limit 3", (c["id"],)).fetchall()
+    wins = []
+    for h in hls:
+        for w in json.loads(h["winners"] or "[]"):
+            if w.get("place") in PLACES:
+                wins.append(f'{esc(w["place"])} · {esc(w["name"])} <span class="muted">({esc(h["title"])})</span>')
+    until = parse_dt(c["recruit_until"]) if "recruit_until" in keys and c["recruit_until"] else None
+    if until and until.date() < datetime.now().date():
+        until = None
+    status = f"Open until {until:%d %b}" if until else "Open now"
+    if not offers:
+        offers = [f"{n_next} upcoming event{'s' if n_next != 1 else ''} to help run" if n_next else "A seat at every event the club runs",
+                  "People who care about the same thing you do"]
+    past_li = "".join(f'<li><span class="mono">{fmt_dt(e["starts_at"], with_time=False)}</span><a href="/e/{e["id"]}" data-bloom>{esc(e["title"])}</a></li>' for e in past)
+    win_li = "".join(f"<li>{w}</li>" for w in wins[:3])
+    stats = f"{n_past} event{'s' if n_past != 1 else ''} run" + (f" · {len(wins)} podium finish{'es' if len(wins) != 1 else ''}" if wins else "")
+    since = (parse_dt(c["created_at"]) or datetime.now()).strftime("%b %Y")
+    cover = c["cover"] if "cover" in keys else ""
+    su = signup_of(c)
+    apply_to = f'href="{esc(su["link"])}" target="_blank" rel="noopener noreferrer"' if su["mode"] == "link" else f'href="/c/{esc(c["slug"])}#join" data-bloom'
+    return f"""<article class="rec{' has-img' if cover else ''}{' has-poster' if c['poster'] else ''}" id="{esc(c['slug'])}" data-reveal style="--club:{safe_accent(c['accent'])};--k:{n % 5}">
+  <header class="rec-head mono"><span>Nº{n + 1:02d} · {esc(c['category'])}</span><span class="rec-status">{status}</span></header>
+  <h2 class="rec-name" style="--len:{longest(c["name"])}"><a href="/c/{esc(c['slug'])}" data-bloom>{esc(c['name'])}</a></h2>
+  {f'<p class="rec-tag">{esc(c["tagline"])}</p>' if c['tagline'] else ''}
+  {f'<figure class="rec-pic"><img src="{esc(cover)}" alt="" loading="lazy" decoding="async"></figure>' if cover else ''}
+  {poster_figure(c["poster"], c["name"], "rec-poster")}
+  <div class="rec-cols">
+    <section><h3 class="mono">Looking for</h3><ul>{''.join(f'<li>{esc(r)}</li>' for r in roles)}</ul></section>
+    <section><h3 class="mono">What you get</h3><ul>{''.join(f'<li>{esc(o)}</li>' for o in offers)}</ul></section>
+    <section><h3 class="mono">Their past</h3>
+      {f'<ol class="rec-past">{past_li}</ol>' if past_li else '<p class="muted">New this year: you would be there from the start.</p>'}
+      {f'<ul class="rec-wins">{win_li}</ul>' if win_li else ''}
+      <p class="mono muted small">{stats} · on Clubbb since {since}</p>
+    </section>
+  </div>
+  <footer class="rec-foot"><a class="btn" {apply_to}>Apply to {esc(c['name'])} →</a><a class="mono" href="/c/{esc(c['slug'])}" data-bloom>See the club page</a></footer>
+</article>"""
+
+
+def page_registrations(con, query):
+    clubs = approved_clubs(con)
+    cat = (query.get("cat") or [""])[0]
+    if cat not in known_categories(con):
+        cat = ""
+    open_ = [c for c in clubs if c["join_open"] and (not cat or c["category"] == cat)]
+    closed = [c for c in clubs if not c["join_open"] and (not cat or c["category"] == cat)]
+    cats = [k for k in known_categories(con) if any(c["category"] == k and c["join_open"] for c in clubs)]
+    chips = "".join(
+        f'<a class="chip{" is-on" if k == cat else ""}" href="/registrations{"?cat=" + urllib.parse.quote(k) if k else ""}"{" aria-current=true" if k == cat else ""}>{esc(k or "All")}</a>'
+        for k in [""] + cats)
+    blocks = "".join(rec_block(con, c, i) for i, c in enumerate(open_))
+    shut = "".join(f'<li><a href="/c/{esc(c["slug"])}" data-bloom>{esc(c["name"])}</a><span class="mono muted">{esc(c["category"])}</span></li>' for c in closed)
+    body = f"""
+{page_hero("Registrations", "Club registrations", "who is hiring")}
+<section class="rec-intro" data-reveal data-branch data-label="Open">
+  <p class="rec-count"><strong>{len(open_)}</strong> club{'s' if len(open_) != 1 else ''} taking new members{' in ' + esc(cat) if cat else ''}.</p>
+  <p class="muted">What each one is looking for, what you get, and what they have done before. Apply on the club page; the club reads every application.</p>
+  <nav class="chips" aria-label="Filter by category">{chips}</nav>
+</section>
+<div class="rec-list">{blocks or '<p class="after mono">No club is taking members right now. Check back soon.</p>'}</div>
+{f'<section class="rec-closed" data-reveal data-branch data-label="Closed"><h2 class="mono">Closed for now</h2><ul>{shut}</ul></section>' if shut else ''}
+"""
+    return 200, layout("Club registrations", body, "registrations", description="Which clubs are taking new members, what they offer, and what they have done.")
+
+
 def page_register(con, error=""):
     body = f"""
 {page_hero("Register", "How to register", "start one")}
-<section class="steps" data-reveal data-branch data-label="Steps">
+<section class="steps steps-wide" data-reveal data-branch data-label="Steps">
   <ol>
     <li><span class="mono">01</span><strong>Fill the form</strong><p>Name, category, one line about the club, a club email and a password. You need the campus code from the posters or your class group.</p></li>
     <li><span class="mono">02</span><strong>Log in any time</strong><p>Use Club login with your club email and password. You also get a one-time backup link; keep it safe.</p></li>
-    <li><span class="mono">03</span><strong>Wait for approval</strong><p>An administrator checks the club is real, then it joins the spiral.</p></li>
-    <li><span class="mono">04</span><strong>Post events</strong><p>From the manage link, publish events and read applications and RSVPs.</p></li>
+    <li><span class="mono">03</span><strong>Wait for approval</strong><p>An administrator checks the club is real, then it joins the other clubs.</p></li>
+    <li><span class="mono">04</span><strong>Post events</strong><p>From your dashboard, publish events, add your own posters, and read applications.</p></li>
   </ol>
 </section>
+<div class="reg">
 <section class="sheet open" data-reveal data-branch data-label="Register">
 {error}
-<form class="form" method="post" action="/register">
+<form class="form" method="post" action="/register" data-club-preview>
   <label class="field"><span>Club name</span><input name="name" required maxlength="80" placeholder="Robotics Club"></label>
-  <label class="field"><span>Category</span><select name="category">{''.join(f'<option>{c}</option>' for c in CATEGORIES)}</select></label>
-  <label class="field"><span>Tagline</span><input name="tagline" maxlength="120" placeholder="One line students will remember"></label>
+  {category_field(con)}
+  <label class="field"><span>Tagline</span><input name="tagline" maxlength="120" placeholder="It worked on our machine."></label>
   <label class="field"><span>About</span><textarea name="about" rows="5" maxlength="2000" placeholder="Two short paragraphs. Leave a blank line between them."></textarea></label>
-  <label class="field"><span>Club colour</span><input name="accent" type="color" value="#ff1400"></label>
+  <label class="field"><span>Club colour</span><input name="accent" type="color" value="#ff3ea5"></label>
   <label class="field"><span>Club email (you log in with this)</span><input name="email" type="email" required maxlength="120" placeholder="club@example.com" autocomplete="email"></label>
   <div class="grid two">
     <label class="field"><span>Password (8+ characters)</span><input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
@@ -857,12 +1464,71 @@ def page_register(con, error=""):
   <label class="field"><span>Website</span><input name="website" type="url" maxlength="160" placeholder="https://example.com"></label>
   <input type="hidden" name="banner" value="solid">
   <label class="check"><input type="checkbox" name="join_open" value="1" checked> Show an application form on the page</label>
+  <label class="field"><span>Looking for, one per line (optional)</span><textarea name="roles" rows="3" maxlength="800" placeholder="First-years who like building things"></textarea></label>
+  <label class="field"><span>What members get, one per line (optional)</span><textarea name="offers" rows="3" maxlength="800" placeholder="Weekly build nights"></textarea></label>
   {code_field()}
   <button class="btn" type="submit">Create club page</button>
 </form>
 </section>
+<aside class="reg-side" aria-hidden="true">
+  <div class="rp-tilt"><div class="reg-poster">
+    <span class="rp-top mono"><span data-pv="category">technical</span><span>Clubbb {datetime.now():%Y}</span></span>
+    <span class="rp-mark"><i></i><i></i><i></i><i data-pv="mark">Y</i></span>
+    <strong data-pv="name">Your club</strong>
+    <span class="rp-tag" data-pv="tagline">It worked on our machine.</span>
+  </div></div>
+  <p class="rp-note">Your poster, drawn as you type</p>
+</aside>
+</div>
 """
     return 200, layout("How to register", body, "register")
+
+
+def page_organise(con, error="", form=None):
+    v = lambda k: esc((form or {}).get(k, ""))
+    body = f"""
+{page_hero("Host", "Events login", "no club needed")}
+<div class="reg org">
+<section class="sheet open">
+{error}
+<form class="form" method="post" action="/organise">
+  <label class="field"><span>Your name or group, as shown on the event</span><input name="name" required maxlength="80" value="{v('name')}" placeholder="Hostel Block C"></label>
+  <label class="field"><span>Email (you log in with this)</span><input name="email" type="email" required maxlength="120" value="{v('email')}" placeholder="you@example.com" autocomplete="username"></label>
+  <div class="grid two">
+    <label class="field"><span>Password (8+ characters)</span><input name="password" type="password" required minlength="8" autocomplete="new-password"></label>
+    <label class="field"><span>Repeat password</span><input name="password2" type="password" required minlength="8" autocomplete="new-password"></label>
+  </div>
+  {code_field()}
+  <button class="btn" type="submit">Create events login</button>
+</form>
+</section>
+<aside class="org-side">
+  <h2>Just here to post events</h2>
+  <ol><li>Make a login. No club page, no applications.</li><li>Add your event, with your own poster.</li><li>An administrator approves you once, then your events go public.</li><li>Add photos when it is over.</li></ol>
+  <p>Already have one? <a href="/login">Log in</a><br>Running a club? <a href="/register">Register it</a></p>
+</aside>
+</div>"""
+    return 200, layout("Events login", body, "login")
+
+
+def handle_organise(con, form):
+    bad = lambda status, msg: (status, page_organise(con, msg if msg.startswith("<") else f'<p class="notice err">{msg}</p>', form)[1])
+    if not student_ok(con, form):
+        return bad(403, CODE_ERR)
+    name, email, pw = clean(form.get("name", ""), 80), clean(form.get("email", ""), 120).lower(), form.get("password", "")
+    if len(name) < 2:
+        return bad(400, "A name is required.")
+    if not ok_email(email):
+        return bad(400, "An email is required: it is how you log in.")
+    if len(pw) < 8 or pw != form.get("password2", ""):
+        return bad(400, "The password must be 8+ characters and both boxes must match.")
+    token = secrets.token_urlsafe(18)
+    cur = con.execute("insert into clubs(slug,name,category,email,join_open,status,manage_hash,created_at,pw_hash,role) values(?,?,?,?,0,'pending',?,?,?,'events')",
+                      (unique_slug(con, name), name, "social", email, token_hash(token), now(), hash_password(pw)))
+    con.commit()
+    club = con.execute("select * from clubs where id=?", (cur.lastrowid,)).fetchone()
+    login_club(club)
+    return page_registered(con, club, token)
 
 
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "hello@clubbb.example")
@@ -871,6 +1537,7 @@ CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "hello@clubbb.example")
 def page_contact(con):
     body = f"""
 {page_hero("Contact", "Contact us", "say hello")}
+<div class="ct">
 <section class="steps" data-reveal data-branch data-label="Steps">
   <ol>
     <li><span class="mono">01</span><strong>Write to us</strong><p><a href="mailto:{esc(CONTACT_EMAIL)}">{esc(CONTACT_EMAIL)}</a></p></li>
@@ -878,6 +1545,8 @@ def page_contact(con):
     <li><span class="mono">03</span><strong>Something wrong on a page?</strong><p>Tell us the address of the page and what needs to change.</p></li>
   </ol>
 </section>
+<div class="ct-hello" aria-hidden="true"><div class="ct-turn"><i>Hello</i><i>Hello</i><i>Hello</i>{glitch("Hello", "g2")}</div></div>
+</div>
 """
     return 200, layout("Contact", body, "contact")
 
@@ -886,9 +1555,9 @@ def page_registered(con, club, token):
     body = f"""
 <section class="hero compact">
   <p class="eyebrow">Saved</p>
-  <h1>{esc(club['name'])} is registered.</h1>
-  <p class="lede">It is pending administrator approval. You are logged in on this device. Next time, use
-     <a href="/login">Club login</a> with {esc(club['email'])} and your password.</p>
+  <h1>{esc(club['name'])} is {"ready" if club["role"] == "events" else "registered"}.</h1>
+  <p class="lede">{"You can add events now. They go public once an administrator approves you." if club["role"] == "events" else "It is pending administrator approval."} You are logged in on this device. Next time, use
+     <a href="/login">Login</a> with {esc(club['email'])} and your password.</p>
 </section>
 <section class="card">
   <p class="mono muted">Backup link (works if you forget the password; shown only once)</p>
@@ -901,6 +1570,14 @@ def page_registered(con, club, token):
     return 201, layout("Registered", body)
 
 
+def signup_line(cfg: dict) -> str:
+    """The sign-up settings in a few words."""
+    if cfg["mode"] == "link":
+        return "Opens " + esc(link_host(cfg["link"]))
+    asked = [q[1] for q in questions(cfg)]
+    return "Asks name, email" + "".join(", " + esc(a[:1].lower() + a[1:] if a in [v[0] for v in ASKS.values()] else a) for a in asked)
+
+
 def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     club = club_by_token(con, token)
     if not club:
@@ -908,9 +1585,10 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     apps = con.execute("select count(*) from applications where club_id=?", (club["id"],)).fetchone()[0]
     evs = con.execute("select count(*) from events where club_id=?", (club["id"],)).fetchone()[0]
     status = (
-        '<p class="notice ok">Live in the directory.</p>'
+        ('<p class="notice ok">Approved. Your events are public.</p>' if club["role"] == "events" else '<p class="notice ok">Live in the directory.</p>')
         if club["status"] == "approved"
-        else '<p class="notice">Pending approval. The page is not public yet.</p>'
+        else ('<p class="notice">Pending approval. You can add events now; they go public once an administrator approves you.</p>' if club["role"] == "events"
+              else '<p class="notice">Pending approval. The page is not public yet.</p>')
     )
     d = draft or {}
     v = lambda k, default="": esc(d.get(k, default))
@@ -928,39 +1606,69 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
             mark = (f'<span class="tag hard">venue clash: {esc(hard[0]["title"])}</span>' if hard
                     else f'<span class="tag">overlaps {len(cl)} event{"s" if len(cl) != 1 else ""}</span>')
         rows.append(f'<tr><td><a href="/e/{e["id"]}">{esc(e["title"])}</a> {mark}</td><td class="mono">{fmt_dt(e["starts_at"])}</td>'
-                    f'<td>{esc(e["venue"])}</td><td class="mono">{e["going"]}</td><td class="mono">{e["reminders"]}</td></tr>')
-    own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th>When</th><th>Venue</th><th>RSVPs</th><th>Reminders</th></tr></thead><tbody>'
+                    f'<td>{esc(e["venue"])}</td><td class="mono">{"on your page" if signup_of(e)["mode"] == "link" else e["going"]}</td><td class="mono">{e["reminders"]}</td></tr>')
+    own = ('<div class="tablewrap"><table><thead><tr><th>Event</th><th>When</th><th>Venue</th><th>Signed up</th><th>Reminders</th></tr></thead><tbody>'
            + "".join(rows) + "</tbody></table></div>") if rows else '<p class="muted">No upcoming events yet.</p>'
-    past = con.execute("select id,title,starts_at from events where club_id=? and starts_at<? order by starts_at desc limit 40",
+    posters = "".join(
+        f'<details class="card poster-edit"><summary>{"Change the" if e["poster"] else "Add a"} poster: {esc(e["title"])}</summary>'
+        f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/poster" enctype="multipart/form-data">'
+        + poster_field(e["poster"], "Poster (any shape)", "Shown whole, never cropped.")
+        + '<button class="btn" type="submit">Save poster</button></form></details>' for e in mine)
+    signups = "".join(
+        f'<details class="card poster-edit" id="signup-{e["id"]}"{" open" if d.get("_event") == e["id"] else ""}><summary>Sign-up form: {esc(e["title"])}'
+        f'<span class="su-now">{signup_line(signup_of(e))}</span></summary>'
+        + (error if d.get("_event") == e["id"] else "") +
+        f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/signup#signup-{e["id"]}">'
+        + signup_editor(read_signup(d)[0] if d.get("_event") == e["id"] else signup_of(e))
+        + '<button class="btn" type="submit">Save sign-up form</button></form></details>' for e in mine)
+    past = con.execute("select id,title,starts_at,photos from events where club_id=? and starts_at<? order by starts_at desc limit 40",
                        (club["id"], datetime.now().strftime("%Y-%m-%dT%H:%M"))).fetchall()
     hls = con.execute("select * from highlights where club_id=? order by created_at desc", (club["id"],)).fetchall()
     mine_hl = ""
     if hls:
         mine_hl = '<div class="tablewrap"><table><thead><tr><th>Shared</th><th>On home page until</th><th>Photos</th><th></th></tr></thead><tbody>' + "".join(
-            f'<tr><td>{esc(h["title"])} <span class="tag">{"outside" if h["kind"] == "outside" else "club event"}</span></td>'
-            f'<td class="mono">{fmt_dt(h["home_until"], with_time=False)}</td><td class="mono">{len(json.loads(h["photos"] or "[]"))}</td>'
+            f'<tr><td>{esc(h["title"])} <span class="tag">{ {"outside": "outside", "memory": "memory"}.get(h["kind"], "club event") }</span></td>'
+            f'<td class="mono">{"club page only" if h["kind"] == "memory" else fmt_dt(h["home_until"], with_time=False)}</td><td class="mono">{len(json.loads(h["photos"] or "[]"))}</td>'
             f'<td><form method="post" action="{base_url(token)}/highlight/{h["id"]}/delete"><button class="btn btn-ghost" type="submit">Delete</button></form></td></tr>'
             for h in hls) + "</tbody></table></div>"
-    confirm = ""
-    if clashes:
-        confirm = (clash_html(clashes) + '<label class="check"><input type="checkbox" name="confirm_clash" value="1"> '
-                   'I have seen the clash and still want to publish</label>'
-                   '<p class="muted small">Choose the cover image again if you picked one.</p>')
-    body = f"""
-<section class="hero compact">
-  <p class="eyebrow">Dashboard</p>
-  <h1 data-garden="{esc(club['name'])}">{esc(club['name'])}</h1>
-  <p class="lede">Edit the page, add events, and read applications. {evs} events · {apps} applications.</p>
-  {status}{notice}{error}
-</section>
-
-<section class="section">
+    def photo_form(e):
+        have = json.loads(e["photos"] or "[]")
+        thumbs = "".join(f'<label class="ph-rm"><img src="{esc(u)}" alt="" loading="lazy"><input type="checkbox" name="rm_{esc(u.rsplit("/", 1)[-1].split(".")[0])}" value="1"> Remove</label>' for u in have)
+        return (f'<details class="card poster-edit"><summary>{esc(e["title"])}, {fmt_dt(e["starts_at"], with_time=False)}'
+                f'{f" ({len(have)} photo" + ("s" if len(have) != 1 else "") + ")" if have else ""}</summary>'
+                f'<form class="form" method="post" action="{base_url(token)}/event/{e["id"]}/photos" enctype="multipart/form-data">'
+                + (f'<div class="ph-edit">{thumbs}</div>' if have else "")
+                + '<label class="field"><span>Add photos (up to 8 at a time)</span><input name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple data-shrink></label>'
+                '<button class="btn" type="submit">Save photos</button></form></details>')
+    past_photos = "".join(photo_form(e) for e in past) or '<p class="muted">Your events appear here once they have started.</p>'
+    solo = club["role"] == "events"
+    joining = "" if solo else f"""<section class="section" id="applications">
+  <h2>How students apply</h2>
+  <p class="muted small">{"This is the form behind Apply to join on your page." if club["join_open"] else "Applications are closed. Turn on Accept applications above to use this."}</p>
+  {error if d.get("_club") else ""}
+  <form class="form card" method="post" action="{base_url(token)}/signup#applications">
+    {signup_editor(read_signup(d)[0] if d.get("_club") else signup_of(club), club=True)}
+    <button class="btn" type="submit">Save application form</button>
+  </form>
+</section>"""
+    if solo:
+        profile = f"""<section class="section">
+  <h2>Your details</h2>
+  <form class="form card" method="post" action="{base_url(token)}/profile">
+    <div class="grid two">
+      <label class="field"><span>Name shown on your events</span><input name="name" value="{esc(club['name'])}" required maxlength="80"></label>
+      <label class="field"><span>Email (you log in with this)</span><input name="email" type="email" value="{esc(club['email'])}" required maxlength="120"></label>
+    </div>
+    <button class="btn" type="submit">Save details</button>
+  </form>
+</section>"""
+    else:
+        profile = f"""<section class="section" id="page">
   <h2>Page</h2>
   <form class="form card" method="post" action="{base_url(token)}/profile" enctype="multipart/form-data">
     <div class="grid two">
       <label class="field"><span>Name</span><input name="name" value="{esc(club['name'])}" required maxlength="80"></label>
-      <label class="field"><span>Category</span>
-        <select name="category">{''.join(f'<option{" selected" if c == club["category"] else ""}>{c}</option>' for c in CATEGORIES)}</select></label>
+      {category_field(con, club["category"])}
     </div>
     <label class="field"><span>Tagline</span><input name="tagline" value="{esc(club['tagline'])}" maxlength="120"></label>
     <label class="field"><span>About</span><textarea name="about" rows="7" maxlength="2000">{esc(club['about'])}</textarea></label>
@@ -974,14 +1682,43 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     </div>
     <label class="field"><span>Club photo, landscape works best (any size; big photos are shrunk before upload)</span><input name="cover" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>
     {f'<p class="muted small">Current photo: <a href="{esc(club["cover"])}">view</a>. Upload a new one to replace it.</p>' if club["cover"] else '<p class="muted small">Shown when someone hovers your card, and on your club page.</p>'}
-    <label class="check"><input type="checkbox" name="join_open" value="1" {"checked" if club["join_open"] else ""}> Accept applications</label>
+    <label class="check"><input type="checkbox" name="join_open" value="1" {"checked" if club["join_open"] else ""}> Accept applications (lists you on Club registrations)</label>
+    <label class="field"><span>Looking for, one per line</span><textarea name="roles" rows="4" maxlength="800" placeholder="First-years who like building things&#10;A design lead&#10;Someone to run our Instagram">{esc(club['roles'])}</textarea></label>
+    <label class="field"><span>What members get, one per line</span><textarea name="offers" rows="4" maxlength="800" placeholder="Weekly build nights&#10;Travel to two competitions a year&#10;Mentoring from seniors">{esc(club['offers'])}</textarea></label>
+    <label class="field"><span>Applications close on (optional)</span><input name="recruit_until" type="date" value="{esc(club['recruit_until'][:10])}"></label>
+    {poster_field(club["poster"], "Hiring poster (optional, any shape)", "Shown whole on Club registrations and above your application form. It is never cropped.")}
     <button class="btn" type="submit">Save page</button>
   </form>
+</section>"""
+    confirm = ""
+    if clashes:
+        confirm = (clash_html(clashes) + '<label class="check"><input type="checkbox" name="confirm_clash" value="1"> '
+                   'I have seen the clash and still want to publish</label>'
+                   '<p class="muted small">Choose the cover and poster again if you picked them.</p>')
+    body = f"""
+<section class="hero compact">
+  <p class="eyebrow">Dashboard</p>
+  <h1>{esc(club['name'])}</h1>
+  <p class="lede">{f"Add events, then add photos once they are over. {evs} events so far." if solo else f"Edit the page, add events, and read applications. {evs} events · {apps} applications."}</p>
+  {status}{notice}{"" if d.get("_event") or d.get("_club") else error}
 </section>
 
-<section class="section">
+<nav class="dash-nav" aria-label="Dashboard">{"" if solo else '<a href="#page">Page</a><a href="#applications">Applications</a>'}<a href="#events">Events</a><a href="#add-event">Add an event</a><a href="#past-photos">Photos</a><a href="#highlights">Winners</a><a href="#login">Login</a><a href="{base_url(token)}/people">People →</a></nav>
+
+{profile}
+{joining}
+
+<section class="section" id="events">
   <h2>Your upcoming events</h2>
   {own}
+  {signups}
+  {posters}
+</section>
+
+<section class="section" id="past-photos">
+  <h2>Photos from past events</h2>
+  <p class="muted small">They show under Past on the Events page, and on the page of the event.</p>
+  {past_photos}
 </section>
 
 <section class="section" id="add-event">
@@ -989,7 +1726,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
   <form class="form card" method="post" action="{base_url(token)}/event" enctype="multipart/form-data" data-clash-check>
     <div class="grid two">
       <label class="field"><span>Title</span><input name="title" required maxlength="120" value="{v('title')}"></label>
-      <label class="field"><span>Kind</span><select name="kind">{''.join(f'<option{" selected" if k == d.get("kind") else ""}>{k}</option>' for k in KINDS)}</select></label>
+      {picks("Kind", "kind", KINDS, d.get("kind") or "")}
       <label class="field"><span>Starts</span><input name="starts_at" type="datetime-local" required value="{v('starts_at')}"></label>
       <label class="field"><span>Ends</span><input name="ends_at" type="datetime-local" value="{v('ends_at')}"></label>
       <label class="field"><span>Venue</span><input name="venue" maxlength="120" value="{v('venue')}"></label>
@@ -998,9 +1735,10 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
     <div class="clash-live" aria-live="polite"></div>
     {confirm}
     <label class="field"><span>Description</span><textarea name="description" rows="4" maxlength="1500">{v('description')}</textarea></label>
-    <label class="field"><span>Registration link</span><input name="link" maxlength="200" placeholder="https://" value="{v('link')}"></label>
+    {signup_editor(read_signup(d)[0] if d and not (d.get("_event") or d.get("_club")) else {"mode": "site", "link": "", "asks": {}, "own": []})}
     <label class="field"><span>Cover photo, landscape works best (any size; big photos are shrunk before upload)</span><input name="cover" type="file" accept="image/jpeg,image/png,image/webp" data-shrink></label>
     <p class="muted small">The cover is shown at the top of the event page.</p>
+    {poster_field("", "Event poster (optional, any shape)", "Your own design, shown whole on the event page, and on the home page when this is the next event. It is never cropped.")}
     <button class="btn" type="submit">Publish event</button>
   </form>
 </section>
@@ -1010,7 +1748,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
   <form class="form card" method="post" action="{base_url(token)}/highlight" enctype="multipart/form-data">
     <label class="field"><span>Which event?</span>
       <select name="event_id">{''.join(f'<option value="{e["id"]}">{esc(e["title"])} · {fmt_dt(e["starts_at"], with_time=False)}</option>' for e in past)}
-        <option value="outside">An outside event (not run by our club)</option></select></label>
+        <option value="outside">An outside event (not run by {"us" if solo else "our club"})</option></select></label>
     <label class="field"><span>Outside event name (only for outside events)</span><input name="outside_title" maxlength="120" placeholder="e.g. Inter-college Robo Race 2026"></label>
     <div class="grid two">
       <label class="field"><span>1st place</span><input name="w1" maxlength="120" placeholder="Team or names"></label>
@@ -1027,7 +1765,7 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
 </section>
 
 <section class="section" id="login">
-  <h2>Club login</h2>
+  <h2>{"Login" if solo else "Club login"}</h2>
   <form class="form card" method="post" action="{base_url(token)}/password">
     <p class="muted small">{"Change the password for <strong>" + esc(club["email"]) + "</strong>." if club["pw_hash"] else "Set a password so you can log in at <a href='/login'>Club login</a> with <strong>" + (esc(club["email"]) or "your club email") + "</strong>."}</p>
     {'<label class="field"><span>Current password</span><input name="current" type="password" required autocomplete="current-password"></label>' if club["pw_hash"] and isinstance(token, int) else ''}
@@ -1041,78 +1779,192 @@ def page_manage(con, token, notice="", error="", draft=None, clashes=None):
 </section>
 
 <section class="section">
-  <div class="section-head"><h2>People</h2><a class="mono" href="{base_url(token)}/people">Applications and RSVPs →</a></div>
+  <div class="section-head"><h2>People</h2><a class="mono" href="{base_url(token)}/people">{"Who signed up" if solo else "Applications and sign-ups"} →</a></div>
 </section>
 """
     return 200, layout("Dashboard", body)
+
+
+def answer_table(rows: list) -> tuple:
+    """(headings, lines) for people who answered; every question asked over time gets a column."""
+    heads = list(dict.fromkeys(q for r in rows for q, _ in r["pairs"]))
+    lines = [[r["name"], r["email"]] + [dict(map(tuple, r["pairs"])).get(h, "") for h in heads] + [r["created_at"][:10]] for r in rows]
+    return ["Name", "Email"] + heads + ["Date"], lines
+
+
+def people_of(con, club, eid=None) -> list:
+    """Applications to the club, or the sign-ups of one of its events."""
+    if eid is None:
+        rows = con.execute("select * from applications where club_id=? order by created_at desc", (club["id"],)).fetchall()
+    else:
+        rows = con.execute("select * from rsvps where event_id=? order by created_at desc", (eid,)).fetchall()
+    out = []
+    for r in rows:
+        pairs = [["Year", r["year"]]] if eid is None and r["year"] else []
+        pairs += json.loads(r["answers"] or "[]")
+        if eid is None and r["message"]:
+            pairs.append([ASKS["why"][0], r["message"]])
+        out.append({"name": r["name"], "email": r["email"], "pairs": pairs, "created_at": r["created_at"]})
+    return out
+
+
+def people_csv(con, token, what: str):
+    """The same list as a spreadsheet file: (name, text), or None."""
+    club = club_by_token(con, token)
+    if not club:
+        return None
+    if what == "applications":
+        name, rows = club["slug"] + "-applications", people_of(con, club)
+    else:
+        ev = con.execute("select * from events where id=? and club_id=?", (int(what), club["id"])).fetchone()
+        if not ev:
+            return None
+        name, rows = slugify(ev["title"]), people_of(con, club, ev["id"])
+    heads, lines = answer_table(rows)
+    # a spreadsheet would run text that starts like a formula, so mark it as text (phone numbers are fine)
+    safe = lambda t: "'" + t if re.match(r"[=@+\-\t\r]", t) and not re.fullmatch(r"\+?[\d ()-]+", t) else t
+    buf = io.StringIO()
+    csv.writer(buf).writerows([[safe(str(c)) for c in line] for line in [heads] + lines])
+    return name, "\ufeff" + buf.getvalue()
 
 
 def page_people(con, token):
     club = club_by_token(con, token)
     if not club:
         return 404, layout("Not found", '<h1>Invalid manage link</h1>')
-    apps = con.execute("select * from applications where club_id=? order by created_at desc", (club["id"],)).fetchall()
-    rsvps = con.execute(
-        "select r.*, e.title from rsvps r join events e on e.id=r.event_id "
-        "where e.club_id=? order by r.created_at desc", (club["id"],)
-    ).fetchall()
-    app_rows = "".join(
-        f"<tr><td>{esc(a['name'])}</td><td>{esc(a['email'])}</td><td>{esc(a['year'])}</td>"
-        f"<td>{esc(a['message'])}</td><td class=mono>{esc(a['created_at'][:10])}</td></tr>"
-        for a in apps
-    ) or '<tr><td colspan="5" class="muted">No applications yet.</td></tr>'
-    rsvp_rows = "".join(
-        f"<tr><td>{esc(r['title'])}</td><td>{esc(r['name'])}</td><td>{esc(r['email'])}</td>"
-        f"<td class=mono>{esc(r['created_at'][:10])}</td></tr>"
-        for r in rsvps
-    ) or '<tr><td colspan="4" class="muted">No RSVPs yet.</td></tr>'
+    base = base_url(token)
+
+    def block(title, rows, what, empty, sub=""):
+        heads, lines = answer_table(rows)
+        table = (f'<div class="tablewrap"><table><thead><tr>{"".join(f"<th>{esc(h)}</th>" for h in heads)}</tr></thead><tbody>'
+                 + "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in line) + "</tr>" for line in lines) + "</tbody></table></div>") if rows else f'<p class="muted">{empty}</p>'
+        get = f'<a class="mono" href="{base}/people/{what}.csv" download>Download as a spreadsheet ↓</a>' if rows else ""
+        return f'<section class="section"><div class="section-head"><h2>{esc(title)} <span class="count">{len(rows)}</span></h2>{get}</div>{sub}{table}</section>'
+
+    blocks = "" if club["role"] == "events" else block("Applications", people_of(con, club), "applications", "No applications yet.")
+    evs = con.execute("select * from events where club_id=? order by starts_at desc", (club["id"],)).fetchall()
+    for e in evs:
+        rows, su = people_of(con, club, e["id"]), signup_of(e)
+        if not rows and e["starts_at"] < datetime.now().strftime("%Y-%m-%dT%H:%M"):
+            continue
+        away = f'People sign up for this one on your own page ({esc(link_host(su["link"]))}).' if su["mode"] == "link" else ""
+        blocks += block(e["title"], rows, str(e["id"]), away or "Nobody has signed up yet.",
+                        f'<p class="muted small">{fmt_dt(e["starts_at"])}</p>')
     body = f"""
-<p class="crumb"><a href="{base_url(token)}">Dashboard</a> / People</p>
-<h1>{esc(club['name'])} · people</h1>
-<section class="section"><h2>Applications</h2>
-<div class="tablewrap"><table><thead><tr><th>Name</th><th>Email</th><th>Year</th><th>Message</th><th>Date</th></tr></thead>
-<tbody>{app_rows}</tbody></table></div></section>
-<section class="section"><h2>RSVPs</h2>
-<div class="tablewrap"><table><thead><tr><th>Event</th><th>Name</th><th>Email</th><th>Date</th></tr></thead>
-<tbody>{rsvp_rows}</tbody></table></div></section>
+<p class="crumb"><a href="{base}">Dashboard</a> / People</p>
+<h1>{esc(club['name'])}: people</h1>
+{blocks or '<p class="muted">Add an event and the people who sign up will be listed here.</p>'}
 """
     return 200, layout("People", body)
 
 
-def page_admin(con, key, notice=""):
-    if not secrets.compare_digest((key or "").encode(), admin_key().encode()):
-        return 403, layout("Admin", '<h1>Admin</h1><p class="empty">Add <code>?key=…</code> with the admin key.</p>')
-    pending = con.execute("select * from clubs where status='pending' order by created_at").fetchall()
-    live = con.execute("select count(*) from clubs where status='approved'").fetchone()[0]
-    rows = "".join(
-        f"<tr><td><strong>{esc(c['name'])}</strong><br><span class=muted>{esc(c['category'])} · {esc(c['email'])}</span></td>"
-        f"<td>{esc(c['tagline'])}</td><td class=mono>{esc(c['created_at'][:10])}</td>"
-        f'<td><form method="post" action="/admin/approve"><input type="hidden" name="key" value="{esc(key)}">'
-        f'<input type="hidden" name="id" value="{c["id"]}"><button class="btn" type="submit">Approve</button></form></td></tr>'
-        for c in pending
-    ) or '<tr><td colspan="4" class="muted">Nothing pending.</td></tr>'
+def page_admin_login(error=""):
+    return 200, layout("Admin", f"""{page_hero("Admin")}
+<section class="sheet open"><form class="form" method="post" action="/admin/login">{error}
+  <label class="field"><span>Admin key</span><input name="key" type="password" required maxlength="200" autocomplete="current-password"></label>
+  <button class="btn" type="submit">Open admin</button></form>
+  <p class="muted small">Whoever runs the server can see the key with: python3 app.py admin-key</p></section>""")
+
+
+def handle_admin_login(con, form):
+    if too_many("admin", 10):
+        return 429, page_admin_login('<p class="notice err">Too many tries. Wait ten minutes.</p>')[1], None
+    if not hmac.compare_digest(form.get("key", "").strip().encode(), admin_key().encode()):
+        count_try("admin")
+        return 403, page_admin_login('<p class="notice err">That key is not right.</p>')[1], None
+    set_cookie("cb_admin", admin_cookie(), 12 * 3600)
+    return 303, "", "/admin"
+
+
+def page_admin(con, notice=""):
+    if not is_admin():
+        return page_admin_login()
+    clubs = con.execute("select * from clubs order by status='approved', status, name").fetchall()
+    n = lambda st: sum(c["status"] == st for c in clubs)
+
+    def act(c, what, label, ask=""):
+        ask = f' data-ask="{esc(ask)}"' if ask else ""
+        return (f'<form method="post" action="/admin/club/{c["id"]}/{what}"{ask}>'
+                f'<button class="btn btn-ghost" type="submit">{label}</button></form>')
+
+    def row(c):
+        acts = act(c, "approve", "Approve" if c["status"] == "pending" else "Bring back") if c["status"] != "approved" else act(c, "suspend", "Suspend")
+        acts += act(c, "reset", "New login link", f"Log {c['name']} out everywhere and make a new link?")
+        if c["status"] == "pending":
+            acts += act(c, "delete", "Delete", f"Delete {c['name']} and everything it added?")
+        return (f"<tr><td><strong>{esc(c['name'])}</strong><br><span class=muted>{'events only' if c['role'] == 'events' else esc(c['category'])} · {esc(c['email'])}</span></td>"
+                f"<td>{esc(c['status'])}</td><td>{esc(c['tagline'])}</td><td class=mono>{esc(c['created_at'][:10])}</td><td><div class='acts'>{acts}</div></td></tr>")
+
+    rows = "".join(row(c) for c in clubs) or '<tr><td colspan="5" class="muted">No clubs yet.</td></tr>'
+    shared = "".join(f'<form class="copyline" method="post" action="/admin/highlight/{h["id"]}/delete"><span>{esc(h["title"])} · {esc(h["club_name"])} · {fmt_dt(h["created_at"], with_time=False)}</span>'
+                     f'<button class="btn btn-ghost" type="submit">Delete</button></form>' for h in hl_rows(con, "1=1")[:30])
     body = f"""
 <p class="eyebrow">Admin</p>
-<h1>Approvals</h1>
-<p class="lede">{len(pending)} pending · {live} live.</p>
+<h1>Clubs</h1>
+<p class="lede">{n("pending")} pending · {n("approved")} live{f' · {n("suspended")} suspended' if n("suspended") else ''}.</p>
 {notice}
+<div class="tablewrap"><table><thead><tr><th>Club</th><th>Status</th><th>Tagline</th><th>Registered</th><th></th></tr></thead>
+<tbody>{rows}</tbody></table></div>
+<p class="muted small">Suspend hides a club and its events and shuts out its login. Nothing is deleted, and you can bring it back.</p>
 <section class="card">
-  <p class="mono muted">Recent highlights (delete anything that should not be there)</p>
-  {''.join(f'<form class="copyline" method="post" action="/admin/highlight/{h["id"]}/delete"><input type="hidden" name="key" value="{esc(key)}"><span>{esc(h["title"])} · {esc(h["club_name"])} · {fmt_dt(h["created_at"], with_time=False)}</span><button class="btn btn-ghost" type="submit">Delete</button></form>' for h in hl_rows(con, "1=1")[:30]) or '<p class="muted">Nothing shared yet.</p>'}
-</section>
-<section class="card">
-  <p class="mono muted">Campus code (students type it once to RSVP, apply, set reminders or register a club)</p>
+  <h2>Campus code</h2>
+  <p class="muted small">Students type it once to save a seat, apply, set reminders or register a club.</p>
   <form class="copyline" method="post" action="/admin/code">
-    <input type="hidden" name="key" value="{esc(key)}">
-    <input name="code" value="{esc(campus_code())}" maxlength="30" style="max-width:240px">
+    <input name="code" value="{esc(campus_code())}" maxlength="30" aria-label="Campus code" style="max-width:240px">
     <button class="btn btn-ghost" type="submit">Change code</button>
   </form>
   <p class="muted small">Change it each semester. Everyone who had the old one types the new one once.</p>
 </section>
-<div class="tablewrap"><table><thead><tr><th>Club</th><th>Tagline</th><th>Registered</th><th></th></tr></thead>
-<tbody>{rows}</tbody></table></div>
+<section class="card">
+  <h2>Recent memories</h2>
+  <p class="muted small">Delete anything that should not be there.</p>
+  {shared or '<p class="muted">Nothing shared yet.</p>'}
+</section>
+<form method="post" action="/admin/logout"><button class="btn btn-ghost" type="submit">Log out of admin</button></form>
 """
     return 200, layout("Admin", body)
+
+
+def handle_admin_club(con, cid: int, what: str):
+    c = con.execute("select * from clubs where id=?", (cid,)).fetchone()
+    if not c:
+        return page_admin(con, '<p class="notice err">That club is gone.</p>')
+    name = esc(c["name"])
+    if what == "approve":
+        con.execute("update clubs set status='approved' where id=?", (cid,))
+        note = f"{name} is live."
+    elif what == "suspend":
+        con.execute("update clubs set status='suspended' where id=?", (cid,))
+        note = f"{name} is suspended and hidden."
+    elif what == "reset":
+        token = secrets.token_urlsafe(24)
+        con.execute("update clubs set pw_hash='', manage_hash=? where id=?", (token_hash(token), cid))
+        note = (f"{name} is logged out everywhere. Send them this link; they set a new password at the bottom of the page. It is shown only once.<br>"
+                f"<code>{esc(SITE_URL)}/manage/{token}</code>")
+    elif c["status"] != "pending":
+        return page_admin(con, '<p class="notice err">Only clubs that were never approved can be deleted. Suspend it instead.</p>')
+    else:
+        delete_club(con, c)
+        note = f"{name} is deleted."
+    con.commit()
+    return page_admin(con, f'<p class="notice ok">{note}</p>')
+
+
+def delete_club(con, c) -> None:
+    """Remove a club with its events, sign-ups and pictures."""
+    cid, gone = c["id"], [c["cover"], c["poster"]]
+    for e in con.execute("select id,cover,poster,photos from events where club_id=?", (cid,)).fetchall():
+        gone += [e["cover"], e["poster"]] + json.loads(e["photos"] or "[]")
+        for table in ("rsvps", "reminders"):
+            con.execute(f"delete from {table} where event_id=?", (e["id"],))
+    for h in con.execute("select photos from highlights where club_id=?", (cid,)).fetchall():
+        gone += json.loads(h["photos"] or "[]")
+    for table in ("events", "highlights", "applications"):
+        con.execute(f"delete from {table} where club_id=?", (cid,))
+    con.execute("delete from clubs where id=?", (cid,))
+    con.commit()
+    for url in gone:
+        drop_upload(url)
 
 
 # --------------------------------------------------------------------------
@@ -1162,7 +2014,11 @@ def to_int(value, default=0) -> int:
 
 
 def clean(value: str, limit: int = 500) -> str:
-    return (value or "").strip()[:limit]
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", (value or "").replace("\r\n", "\n")).strip()[:limit]
+
+
+def ok_email(value: str) -> bool:
+    return bool(re.fullmatch(r"[^\s@<>\"',;:()]+@[^\s@<>\"',;:()]+\.[^\s@<>\"',;:()]+", value or ""))
 
 
 def handle_register(con, form):
@@ -1173,13 +2029,11 @@ def handle_register(con, form):
         return 400, page_register(con, '<p class="notice err">A club name is required.</p>')[1]
     email = clean(form.get("email", ""), 120)
     pw = form.get("password", "")
-    if "@" not in email:
+    if not ok_email(email):
         return 400, page_register(con, '<p class="notice err">A club email is required: it is how you log in.</p>')[1]
     if len(pw) < 8 or pw != form.get("password2", ""):
         return 400, page_register(con, '<p class="notice err">The password must be 8+ characters and both boxes must match.</p>')[1]
-    category = form.get("category", "technical")
-    if category not in CATEGORIES:
-        category = "technical"
+    category = read_category(con, form, "technical")
     token = secrets.token_urlsafe(18)
     slug = unique_slug(con, name)
     con.execute(
@@ -1189,12 +2043,13 @@ def handle_register(con, form):
             slug, name, category, clean(form.get("tagline", ""), 120),
             clean(form.get("about", ""), 2000), safe_accent(form.get("accent", "")),
             form.get("banner") if form.get("banner") in BANNERS else "solid",
-            clean(form.get("email", ""), 120), clean(form.get("instagram", ""), 60),
-            clean(form.get("website", ""), 160), 1 if form.get("join_open") else 0,
+            clean(form.get("email", ""), 120), re.sub(r"[^A-Za-z0-9._]", "", form.get("instagram", ""))[:30],
+            clean_url(form.get("website", "")), 1 if form.get("join_open") else 0,
             "pending", token_hash(token), now(),
         ),
     )
     con.execute("update clubs set pw_hash=?, email=? where slug=?", (hash_password(pw), email.lower(), slug))
+    con.execute("update clubs set roles=?, offers=? where slug=?", (clean(form.get("roles", ""), 800), clean(form.get("offers", ""), 800), slug))
     con.commit()
     club = con.execute("select * from clubs where slug=?", (slug,)).fetchone()
     login_club(club)
@@ -1205,21 +2060,86 @@ def handle_profile(con, token, form, files=None):
     club = club_by_token(con, token)
     if not club:
         return 404, layout("Not found", "<h1>Invalid manage link</h1>")
+    if club["role"] == "events":
+        name, email = clean(form.get("name", ""), 80), clean(form.get("email", ""), 120).lower()
+        if len(name) < 2 or not ok_email(email):
+            return 400, page_manage(con, token, error='<p class="notice err">A name and an email are required.</p>')[1]
+        con.execute("update clubs set name=?, email=? where id=?", (name, email, club["id"]))
+        con.commit()
+        return page_manage(con, token, notice='<p class="notice ok">Details saved.</p>')
     con.execute(
         "update clubs set name=?,category=?,tagline=?,about=?,accent=?,banner=?,email=?,instagram=?,website=?,join_open=? where id=?",
         (
-            clean(form.get("name", club["name"]), 80), form.get("category") if form.get("category") in CATEGORIES else club["category"],
+            clean(form.get("name", club["name"]), 80), read_category(con, form, club["category"]),
             clean(form.get("tagline", ""), 120), clean(form.get("about", ""), 2000),
             safe_accent(form.get("accent", "")), form.get("banner") if form.get("banner") in BANNERS else club["banner"],
-            clean(form.get("email", ""), 120), clean(form.get("instagram", ""), 60),
-            clean(form.get("website", ""), 160), 1 if form.get("join_open") else 0, club["id"],
+            clean(form.get("email", ""), 120), re.sub(r"[^A-Za-z0-9._]", "", form.get("instagram", ""))[:30],
+            clean_url(form.get("website", "")), 1 if form.get("join_open") else 0, club["id"],
         ),
     )
+    until = form.get("recruit_until", "")
+    con.execute("update clubs set roles=?, offers=?, recruit_until=? where id=?",
+                (clean(form.get("roles", ""), 800), clean(form.get("offers", ""), 800),
+                 until if re.fullmatch(r"\d{4}-\d{2}-\d{2}", until or "") else "", club["id"]))
     cover = save_upload(files or {})
     if cover:
         con.execute("update clubs set cover=? where id=?", (cover, club["id"]))
     con.commit()
-    return page_manage(con, token, notice='<p class="notice ok">Page saved.</p>')
+    note = set_poster(con, "clubs", club, form, files)
+    return page_manage(con, token, notice='<p class="notice ok">Page saved.</p>' + note)
+
+
+def handle_signup(con, token, eid, form):
+    """Save how people sign up for one event, or how they apply to the club (no event)."""
+    club = club_by_token(con, token)
+    row = club if eid is None else con.execute("select * from events where id=? and club_id=?", (eid, club["id"])).fetchone() if club else None
+    if not row or (eid is None and club["role"] == "events"):
+        return 404, layout("Not found", page_hero("Not found"))
+    cfg, err = read_signup(form)
+    if err:
+        mark = {"_club": True} if eid is None else {"_event": eid}
+        return 400, page_manage(con, token, error=f'<p class="notice err">Not saved. {esc(err)}</p>', draft={**form, **mark})[1]
+    con.execute(f"update {'clubs' if eid is None else 'events'} set signup=? where id=?", (json.dumps(cfg), row["id"]))
+    con.commit()
+    what = "Application form" if eid is None else f"Sign-up form for {row['title']}"
+    return page_manage(con, token, notice=f'<p class="notice ok" id="saved">{esc(what)} saved. {signup_line(cfg)}.</p>')
+
+
+def handle_event_poster(con, token, eid, form, files):
+    club = club_by_token(con, token)
+    ev = con.execute("select * from events where id=? and club_id=?", (eid, club["id"])).fetchone() if club else None
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found"))
+    note = set_poster(con, "events", ev, form, files) or '<p class="notice">Choose a poster file first.</p>'
+    return page_manage(con, token, notice=note)
+
+
+MAX_PHOTOS = 24
+
+
+def handle_event_photos(con, token, eid, form, files):
+    """Add photos to an event that has started, or remove some."""
+    club = club_by_token(con, token)
+    ev = con.execute("select * from events where id=? and club_id=?", (eid, club["id"])).fetchone() if club else None
+    if not ev:
+        return 404, layout("Not found", page_hero("Not found"))
+    if ev["starts_at"] > datetime.now().strftime("%Y-%m-%dT%H:%M"):
+        return 400, page_manage(con, token, error='<p class="notice err">That event has not happened yet.</p>')[1]
+    have = json.loads(ev["photos"] or "[]")
+    gone = [u for u in have if form.get("rm_" + u.rsplit("/", 1)[-1].split(".")[0])]
+    keep = [u for u in have if u not in gone]
+    sent = len([i for i in (files or {}).get("photos[]", []) if i[2]])
+    new = save_uploads(files, "photos", max(0, min(8, MAX_PHOTOS - len(keep))))
+    if not gone and not new:
+        why = "Choose some photos first." if not sent else f"Those photos could not be used. JPG, PNG or WebP under 5 MB, up to {MAX_PHOTOS} for one event."
+        return 400, page_manage(con, token, error=f'<p class="notice err">{why}</p>')[1]
+    con.execute("update events set photos=? where id=?", (json.dumps(keep + new), eid))
+    con.commit()
+    for u in gone:
+        drop_upload(u)
+    said = [f"{len(new)} photo{'s' if len(new) != 1 else ''} added" if new else "", f"{len(gone)} removed" if gone else "",
+            f"{sent - len(new)} could not be used" if sent > len(new) else ""]
+    return page_manage(con, token, notice=f'<p class="notice ok">{esc(ev["title"])}: {", ".join(x for x in said if x)}.</p>')
 
 
 def handle_event(con, token, form, files=None):
@@ -1236,6 +2156,9 @@ def handle_event(con, token, form, files=None):
         return 400, page_manage(con, token, error='<p class="notice err">That date and time could not be read.</p>', draft=form)[1]
     if parse_dt(ends) < parse_dt(starts):
         return 400, page_manage(con, token, error='<p class="notice err">The event ends before it starts.</p>', draft=form)[1]
+    cfg, bad = read_signup(form)
+    if bad:
+        return 400, page_manage(con, token, error=f'<p class="notice err">Not published yet. {esc(bad)}</p>', draft=form)[1]
     venue = clean(form.get("venue", ""), 120)
     clashes = find_clashes(con, starts, ends, venue, include_club=club["id"])
     if clashes and not form.get("confirm_clash"):
@@ -1244,14 +2167,16 @@ def handle_event(con, token, form, files=None):
                else '<p class="notice">Not published yet: other events run at the same time.</p>')
         return 409, page_manage(con, token, error=msg, draft=form, clashes=clashes)[1]
     cover = save_upload(files or {})
-    con.execute(
-        "insert into events(club_id,title,kind,starts_at,ends_at,venue,description,link,capacity,cover,created_at) values(?,?,?,?,?,?,?,?,?,?,?)",
+    cur = con.execute(
+        "insert into events(club_id,title,kind,starts_at,ends_at,venue,description,signup,capacity,cover,created_at) values(?,?,?,?,?,?,?,?,?,?,?)",
         (club["id"], title, kind, starts, ends or starts, clean(form.get("venue", ""), 120),
-         clean(form.get("description", ""), 1500), clean(form.get("link", ""), 200),
+         clean(form.get("description", ""), 1500), json.dumps(cfg),
          to_int(form.get("capacity")), cover, now()),
     )
     con.commit()
-    note = f'<p class="notice">Published despite {len(clashes)} overlapping event{"s" if len(clashes) != 1 else ""}.</p>' if clashes else ""
+    bad = set_poster(con, "events", {"id": cur.lastrowid, "poster": ""}, form, files)
+    note = bad if "err" in bad else ""
+    note += f'<p class="notice">Published despite {len(clashes)} overlapping event{"s" if len(clashes) != 1 else ""}.</p>' if clashes else ""
     return page_manage(con, token, notice='<p class="notice ok">Event published.</p>' + note)
 
 
@@ -1259,39 +2184,52 @@ def handle_apply(con, slug, form):
     club = club_by_slug(con, slug)
     if not club:
         return 404, layout("Not found", "<h1>Club not found</h1>")
+    su = signup_of(club)
+    if not club["join_open"] or su["mode"] == "link":
+        return page_club(con, slug)
     if not student_ok(con, form):
-        return 403, page_club(con, slug, CODE_ERR)[1]
+        return 403, page_club(con, slug, CODE_ERR, form=form)[1]
     name, email = clean(form.get("name", ""), 80), clean(form.get("email", ""), 120)
-    if not name or "@" not in email:
-        return 400, page_club(con, slug, '<p class="notice err">Name and a valid email are required.</p>')[1]
+    answers, err = read_answers(su, form)
+    if not name or not ok_email(email):
+        err = "Name and a valid email are required."
+    if err:
+        return 400, page_club(con, slug, f'<p class="notice err">{esc(err)}</p>', form=form)[1]
     con.execute(
-        "insert into applications(club_id,name,email,year,message,created_at) values(?,?,?,?,?,?)",
-        (club["id"], name, email, clean(form.get("year", ""), 10), clean(form.get("message", ""), 800), now()),
+        "insert into applications(club_id,name,email,answers,created_at) values(?,?,?,?,?)",
+        (club["id"], name, email, json.dumps(answers), now()),
     )
     con.commit()
-    return page_club(con, slug, '<p class="notice ok">Application sent. The club will reach out by email.</p>')
+    return page_club(con, slug, '<p class="notice ok">Application sent. The club will reach out by email.</p>', done=True)
 
 
 def handle_rsvp(con, eid, form):
     ev = event_by_id(con, eid)
     if not ev:
         return 404, layout("Not found", "<h1>Event not found</h1>")
+    su = signup_of(ev)
+    if su["mode"] == "link":
+        return page_event(con, eid)
     if not student_ok(con, form):
-        return 403, page_event(con, eid, CODE_ERR)[1]
+        return 403, page_event(con, eid, CODE_ERR, form)[1]
     name, email = clean(form.get("name", ""), 80), clean(form.get("email", ""), 120)
-    if not name or "@" not in email:
-        return 400, page_event(con, eid, '<p class="notice err">Name and a valid email are required.</p>')[1]
+    answers, err = read_answers(su, form)
+    if not name or not ok_email(email):
+        err = "Name and a valid email are required."
+    if err:
+        return 400, page_event(con, eid, f'<p class="notice err">{esc(err)}</p>', form)[1]
+    con.execute("begin immediate")
     if ev["capacity"] and rsvp_count(con, eid) >= ev["capacity"]:
         return 400, page_event(con, eid, '<p class="notice err">This event just filled up.</p>')[1]
     try:
-        con.execute("insert into rsvps(event_id,name,email,created_at) values(?,?,?,?)", (eid, name, email, now()))
+        con.execute("insert into rsvps(event_id,name,email,answers,created_at) values(?,?,?,?,?)", (eid, name, email, json.dumps(answers), now()))
         add_reminder(con, eid, email)
         con.commit()
-        msg = ('<p class="notice ok">You are on the list. We will email a reminder a day and an hour before.</p>' if EMAIL_ON
-               else '<p class="notice ok">You are on the list. Add it to your calendar below so you get a reminder.</p>')
+        msg = ('<p class="notice ok">Your seat is saved. We will email a reminder a day and an hour before.</p>' if EMAIL_ON
+               else '<p class="notice ok">Your seat is saved. Add it to your calendar below so you get a reminder.</p>')
     except sqlite3.IntegrityError:
-        msg = '<p class="notice">That email is already on the list.</p>'
-    return page_event(con, eid, msg)
+        msg = '<p class="notice">That email already has a seat.</p>'
+    return page_event(con, eid, msg, done=True)
 
 
 def add_reminder(con, eid, email):
@@ -1312,7 +2250,7 @@ def handle_remind(con, eid, form):
     email = clean(form.get("email", ""), 120)
     if not EMAIL_ON:
         return 400, page_event(con, eid, '<p class="notice">Email reminders are not switched on here. Use a calendar button below.</p>')[1]
-    if "@" not in email or "." not in email.split("@")[-1]:
+    if not ok_email(email):
         return 400, page_event(con, eid, '<p class="notice err">That email does not look right.</p>')[1]
     added = add_reminder(con, eid, email)
     con.commit()
@@ -1363,13 +2301,33 @@ def handle_highlight(con, token, form, files):
     return page_manage(con, token, notice=f'<p class="notice ok">Shared. It shows {where}.</p>')
 
 
+def handle_memory(con, club, form, files):
+    """A memory added from the club page: a title, a day, and photos or a line of text."""
+    fail = lambda msg: (400, page_club(con, club["slug"], mem_error=f'<p class="notice err">{msg}</p>', draft=form)[1], "")
+    title, caption, day = clean(form.get("title", ""), 120), clean(form.get("caption", ""), 300), form.get("day", "")
+    if club["status"] != "approved" or club["role"] != "club":
+        return 404, layout("Not found", page_hero("Not found")), ""
+    if not title:
+        return fail("Give the memory a name.")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not parse_dt(day) or day > now()[:10]:
+        return fail("Pick a day that has already happened.")
+    photos = save_uploads(files, "photos", 8)
+    if not photos and not caption:
+        return fail("Add a photo (JPG, PNG or WebP under 5 MB) or a line about it.")
+    stamp = f"{day}T12:00:00"
+    con.execute("insert into highlights(club_id,event_id,kind,title,caption,winners,photos,created_at,home_until) values(?,null,'memory',?,?,'[]',?,?,?)",
+                (club["id"], title, caption, json.dumps(photos), stamp, stamp))
+    con.commit()
+    return 303, "", f"/c/{club['slug']}#memories"
+
+
 def delete_highlight(con, hid, club_id=None):
     h = con.execute("select * from highlights where id=?", (hid,)).fetchone()
     if not h or (club_id is not None and h["club_id"] != club_id):
         return False
     for url in json.loads(h["photos"] or "[]"):
         f = (UPLOADS / url.rsplit("/", 1)[-1]).resolve()
-        if str(f).startswith(str(UPLOADS.resolve())) and f.is_file():
+        if UPLOADS.resolve() in f.parents and f.is_file():
             f.unlink()
     con.execute("delete from highlights where id=?", (hid,))
     con.commit()
@@ -1378,38 +2336,54 @@ def delete_highlight(con, hid, club_id=None):
 
 def page_login(con, error="", email=""):
     body = f"""
-{page_hero("Login", "Club login", "organisers")}
+{page_hero("Login", "", "clubs and events")}
 <section class="sheet open" data-reveal data-branch data-label="Login">
-  <p class="mono sheet-h">For club organisers</p>
+  <p class="mono sheet-h">Clubs and event organisers log in here</p>
   {error}
   <form class="form" method="post" action="/login">
-    <label class="field"><span>Club email</span><input name="email" type="email" required maxlength="120" autocomplete="username" value="{esc(email)}"></label>
+    <label class="field"><span>Email</span><input name="email" type="email" required maxlength="120" autocomplete="username" value="{esc(email)}"></label>
     <label class="field"><span>Password</span><input name="password" type="password" required autocomplete="current-password"></label>
     <button class="btn" type="submit">Log in</button>
   </form>
-  <p class="muted small">No club yet? <a href="/register">Register one</a>. Forgot the password? Open your backup link and set a new one, or ask the admin.</p>
+  <div class="join-as"><a href="/organise" data-bloom><strong>Just posting events?</strong><span>Make an events login, no club needed →</span></a>
+    <a href="/register" data-bloom><strong>Running a club?</strong><span>Register it and get a page →</span></a></div>
+  <p class="muted small">Forgot the password? Open your backup link and set a new one, or ask the admin.</p>
 </section>"""
-    return 200, layout("Club login", body, "login")
+    return 200, layout("Login", body, "login")
 
 
-def handle_login(con, form, ip):
-    if too_many_fails(ip):
-        return 429, page_login(con, '<p class="notice err">Too many tries. Wait ten minutes.</p>')[1], None
+NO_HASH = "pbkdf2$%d$%s$%s" % (HASH_ROUNDS, "00" * 16, "00" * 32)
+
+
+def handle_login(con, form):
     email = clean(form.get("email", ""), 120).lower()
-    pw = form.get("password", "")
-    for club in con.execute("select * from clubs where lower(email)=? and pw_hash!=''", (email,)):
+    pw = form.get("password", "")[:200]
+    if too_many("login", 60) or too_many("login-email", 10, email):
+        return 429, page_login(con, '<p class="notice err">Too many tries. Wait ten minutes.</p>')[1], None
+    found = con.execute("select * from clubs where lower(email)=? and pw_hash!='' and status!='suspended' limit 5", (email,)).fetchall()
+    if not found:
+        check_password(pw, NO_HASH)                       # take as long as a real one, so it does not give away who has an account
+    for club in found:
         if check_password(pw, club["pw_hash"]):
+            if int(club["pw_hash"].split("$")[1]) < HASH_ROUNDS:
+                con.execute("update clubs set pw_hash=? where id=?", (hash_password(pw), club["id"]))
+                con.commit()
+                club = con.execute("select * from clubs where id=?", (club["id"],)).fetchone()
             login_club(club)
             return 303, "", "/club"
-    _fails.setdefault(ip, []).append(time.time())
-    return 401, page_login(con, '<p class="notice err">That email and password do not match a club.</p>', email)[1], None
+    count_try("login")
+    count_try("login-email", email)
+    return 401, page_login(con, '<p class="notice err">That email and password do not match an account.</p>', email)[1], None
 
 
 def handle_password(con, token, form):
     club = club_by_token(con, token)
     if not club:
         return 404, layout("Not found", page_hero("Not found"))
-    if isinstance(token, int) and club["pw_hash"] and not check_password(form.get("current", ""), club["pw_hash"]):
+    if isinstance(token, int) and too_many("pw", 10, str(club["id"])):
+        return 429, page_manage(con, token, error='<p class="notice err">Too many tries. Wait ten minutes.</p>')[1]
+    if isinstance(token, int) and club["pw_hash"] and not check_password(form.get("current", "")[:200], club["pw_hash"]):
+        count_try("pw", str(club["id"]))
         return 403, page_manage(con, token, error='<p class="notice err">The current password is not right.</p>')[1]
     pw = form.get("password", "")
     if len(pw) < 8 or pw != form.get("password2", ""):
@@ -1421,32 +2395,20 @@ def handle_password(con, token, form):
 
 
 def handle_code(con, form):
-    key = form.get("key", "")
-    if not secrets.compare_digest((key or "").encode(), admin_key().encode()):
-        return 403, layout("Admin", "<h1>Forbidden</h1>")
     code = re.sub(r"[^A-Za-z0-9-]", "", form.get("code", ""))[:30]
     if os.environ.get("CAMPUS_CODE"):
-        return page_admin(con, key, '<p class="notice">The code is set by the CAMPUS_CODE setting; change it there.</p>')
+        return page_admin(con, '<p class="notice">The code is set by the CAMPUS_CODE setting; change it there.</p>')
     if len(code) < 4:
-        return page_admin(con, key, '<p class="notice err">Use at least 4 letters or numbers.</p>')
+        return page_admin(con, '<p class="notice err">Use at least 4 letters or numbers.</p>')
     set_campus_code(code)
-    return page_admin(con, key, f'<p class="notice ok">Campus code is now {esc(code)}. Everyone types it again once.</p>')
-
-
-def handle_approve(con, form):
-    key = form.get("key", "")
-    if not secrets.compare_digest((key or "").encode(), admin_key().encode()):
-        return 403, layout("Admin", "<h1>Forbidden</h1>")
-    con.execute("update clubs set status='approved' where id=?", (form.get("id"),))
-    con.commit()
-    return page_admin(con, key, '<p class="notice ok">Club approved.</p>')
+    return page_admin(con, f'<p class="notice ok">Campus code is now {esc(code)}. Everyone types it again once.</p>')
 
 
 # --------------------------------------------------------------------------
 # ICS
 # --------------------------------------------------------------------------
 def ics_escape(text: str) -> str:
-    return (text or "").replace("\\", "\\\\").replace(",", "\\,").replace(";", "\\;").replace("\n", "\\n")
+    return (text or "").replace("\\", "\\\\").replace(",", "\\,").replace(";", "\\;").replace("\r", "").replace("\n", "\\n")
 
 
 def ics_events(events, name="Clubbb") -> str:
@@ -1481,10 +2443,10 @@ def ics_calendar(con) -> str:
 # --------------------------------------------------------------------------
 def send_mail(to: str, subject: str, body: str) -> None:
     msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = SMTP_FROM, to, subject
+    msg["From"], msg["To"], msg["Subject"] = SMTP_FROM, " ".join(to.split()), " ".join(subject.split())
     msg.set_content(body)
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as s:
-        s.starttls()
+        s.starttls(context=ssl.create_default_context())
         if SMTP_USER:
             s.login(SMTP_USER, SMTP_PASS)
         s.send_message(msg)
@@ -1539,25 +2501,44 @@ def reminder_loop() -> None:
 # --------------------------------------------------------------------------
 # server
 # --------------------------------------------------------------------------
+_gz = {}      # compressed copies of scripts and styles, by name
+
+
+# Only this site's own scripts run, nothing can frame it, and forms can only post back here.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+MAX_FORM, MAX_UPLOAD = 256 * 1024, 45 * 1024 * 1024
+
+
 class App(BaseHTTPRequestHandler):
-    server_version = "Clubbb/1.0"
+    server_version, sys_version = "Clubbb", ""
+    timeout = 30                                          # drop visitors that stall, so they cannot tie the site up
 
     def log_message(self, fmt, *args):
-        print("%s - %s" % (self.address_string(), fmt % args))
+        # private links and typed-in values stay out of the log
+        line = re.sub(r"/(manage|r)/[A-Za-z0-9_-]+", r"/\1/***", fmt % args)
+        line = re.sub(r"\?\S*", "?***", line)
+        print("%s - %s" % (getattr(REQ, "ip", "") or self.address_string(), re.sub(r"[\x00-\x1f\x7f]", "", line)), flush=True)
 
     def send(self, status, body, ctype="text/html; charset=utf-8", extra=None):
-        data = body.encode("utf-8") if isinstance(body, str) else body
+        data = body.encode("utf-8", "replace") if isinstance(body, str) else body
+        head = {"Content-Type": ctype, "Content-Length": str(len(data)), "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "same-origin", "X-Frame-Options": "DENY", "Content-Security-Policy": CSP,
+                "Cross-Origin-Opener-Policy": "same-origin", "Permissions-Policy": "camera=(), microphone=(), geolocation=()"}
+        if getattr(REQ, "https", False):
+            head["Strict-Transport-Security"] = "max-age=31536000"
+        if ctype.startswith("text/html"):
+            head["Cache-Control"] = "no-store" if getattr(REQ, "private", False) else "no-cache"
+        head.update(extra or {})
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        for k, v in (extra or {}).items():
+        for k, v in head.items():
             self.send_header(k, v)
         for c in getattr(REQ, "out", []):
             self.send_header("Set-Cookie", c)
         REQ.out = []
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def redirect(self, location):
         self.send(303, "", extra={"Location": location})
@@ -1570,6 +2551,31 @@ class App(BaseHTTPRequestHandler):
             pass
         REQ.out = []
         REQ.student_now = False
+        REQ.ip, REQ.https = self.client_address[0], False
+        if TRUST_PROXY:                                   # the last address is the one our own proxy saw
+            REQ.ip = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()[:60] or REQ.ip
+            REQ.https = self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
+        REQ.private = bool(re.match(r"/(club|manage|admin|login)(/|\?|$)", self.path))
+
+    def from_here(self) -> bool:
+        """Was this form sent from our own pages? Another site must not act as someone who is logged in here."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
+        host = urllib.parse.urlsplit(origin).netloc.lower()
+        return host in (self.headers.get("Host", "").lower(), urllib.parse.urlsplit(SITE_URL).netloc.lower())
+
+    def failed(self):
+        """Something went wrong while answering: log it, and say so without giving details away."""
+        traceback.print_exc()
+        self.close_connection = True
+        try:
+            self.send(500, layout("Error", page_hero("Something broke") + '<p class="after mono">Try again in a minute.</p>'))
+        except OSError:
+            pass
+
+    def do_HEAD(self):
+        self.do_GET()
 
     def do_GET(self):
         self.start_request()
@@ -1583,10 +2589,13 @@ class App(BaseHTTPRequestHandler):
                 if path.startswith("/uploads/"):
                     name = path[len("/uploads/"):]
                     target = (UPLOADS / name).resolve()
-                    if str(target).startswith(str(UPLOADS.resolve())) and target.is_file():
+                    if UPLOADS.resolve() in target.parents and target.is_file():
                         ext = target.suffix.lower()
                         return self.send(200, target.read_bytes(), {".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp"}.get(ext, "application/octet-stream"))
                     return self.send(404, "not found", "text/plain")
+                if path == "/healthz":                    # for uptime checks: the site answers and the database opens
+                    con.execute("select count(*) from clubs").fetchone()
+                    return self.send(200, "ok", "text/plain")
                 if path == "/":
                     return self.send(*page_home(con))
                 if path == "/clubs":
@@ -1595,6 +2604,10 @@ class App(BaseHTTPRequestHandler):
                     return self.send(*page_events(con, query))
                 if path == "/register":
                     return self.send(*page_register(con))
+                if path == "/organise":
+                    return self.send(*page_organise(con))
+                if path == "/registrations":
+                    return self.send(*page_registrations(con, query))
                 if path == "/contact":
                     return self.send(*page_contact(con))
                 if path == "/login":
@@ -1607,7 +2620,7 @@ class App(BaseHTTPRequestHandler):
                         return self.redirect("/login")
                     return self.send(*(page_people(con, club["id"]) if path.endswith("people") else page_manage(con, club["id"])))
                 if path == "/admin":
-                    return self.send(*page_admin(con, (query.get("key", [""])[0] or "")))
+                    return self.send(*page_admin(con))
                 if path == "/calendar.ics":
                     return self.send(200, ics_calendar(con), "text/calendar; charset=utf-8")
                 if path == "/api/clashes":
@@ -1639,6 +2652,16 @@ class App(BaseHTTPRequestHandler):
                 m = re.fullmatch(r"/e/(\d+)", path)
                 if m:
                     return self.send(*page_event(con, int(m.group(1))))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/people/(applications|\d+)\.csv", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    got = people_csv(con, m.group(1) or club["id"], m.group(2))
+                    if not got:
+                        return self.send(404, layout("Not found", page_hero("Not found")))
+                    return self.send(200, got[1], "text/csv; charset=utf-8",
+                                     {"Content-Disposition": f'attachment; filename="{got[0]}.csv"', "Cache-Control": "no-store"})
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)", path)
                 if m:
                     return self.send(*page_manage(con, m.group(1)))
@@ -1648,37 +2671,62 @@ class App(BaseHTTPRequestHandler):
                 return self.send(404, layout("Not found", page_hero("Not found")))
             finally:
                 con.close()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True                  # the visitor left; nothing to do
         except Exception:
-            traceback.print_exc()
-            self.send(500, layout("Error", "<h1>Something broke</h1><p>The error was logged in the terminal.</p>"))
+            self.failed()
 
     def do_POST(self):
         self.start_request()
-        if int(self.headers.get("Content-Length") or 0) > 45 * 1024 * 1024:
-            return self.send(413, layout("Too large", page_hero("Too large") + '<p class="after mono">That upload is too big. Try fewer or smaller photos.</p>'))
+        self.close_connection = True
         try:
             path = urllib.parse.urlsplit(self.path).path
-            form, files = read_form(self)
+            length = self.headers.get("Content-Length") or "0"
+            if not length.isdigit() or self.headers.get("Transfer-Encoding"):
+                return self.send(400, "bad request", "text/plain")
+            if not self.from_here():
+                return self.send(403, layout("Not sent", page_hero("Not sent") + '<p class="after mono">That form came from another website. Open the page here and try again.</p>'))
             con = connect()
             try:
+                # only people who are logged in (or hold a manage link) may send big files
+                m = re.match(r"/manage/([A-Za-z0-9_-]+)/", path)
+                known = club_by_token(con, m.group(1)) if m else session_club(con) if path.startswith("/club/") else None
+                if int(length) > (MAX_UPLOAD if known else MAX_FORM):
+                    return self.send(413, layout("Too large", page_hero("Too large") + '<p class="after mono">That upload is too big. Try fewer or smaller photos.</p>'))
+                if too_many("post", 600):
+                    return self.send(429, layout("Slow down", page_hero("Slow down") + '<p class="after mono">Too many forms from here. Wait a few minutes.</p>'))
+                count_try("post")
+                form, files = read_form(self)
                 if path == "/register":
                     status, body = handle_register(con, form)
                     return self.send(status, body)
+                if path == "/organise":
+                    return self.send(*handle_organise(con, form))
                 if path == "/login":
-                    status, body, loc = handle_login(con, form, self.client_address[0])
+                    status, body, loc = handle_login(con, form)
                     return self.redirect(loc) if loc else self.send(status, body)
                 if path == "/logout":
                     set_cookie("cb_club", "", 0)
                     return self.redirect("/")
-                if path == "/admin/code":
-                    return self.send(*handle_code(con, form))
-                m = re.fullmatch(r"/admin/highlight/(\d+)/delete", path)
-                if m:
-                    key = form.get("key", "")
-                    if not secrets.compare_digest(key.encode(), admin_key().encode()):
-                        return self.send(403, layout("Admin", "<h1>Forbidden</h1>"))
-                    delete_highlight(con, int(m.group(1)))
-                    return self.send(*page_admin(con, key, '<p class="notice ok">Deleted.</p>'))
+                if path == "/admin/login":
+                    status, body, loc = handle_admin_login(con, form)
+                    return self.redirect(loc) if loc else self.send(status, body)
+                if path.startswith("/admin/"):
+                    if not is_admin():
+                        return self.redirect("/admin")
+                    if path == "/admin/logout":
+                        set_cookie("cb_admin", "", 0)
+                        return self.redirect("/")
+                    if path == "/admin/code":
+                        return self.send(*handle_code(con, form))
+                    m = re.fullmatch(r"/admin/highlight/(\d+)/delete", path)
+                    if m:
+                        delete_highlight(con, int(m.group(1)))
+                        return self.send(*page_admin(con, '<p class="notice ok">Deleted.</p>'))
+                    m = re.fullmatch(r"/admin/club/(\d+)/(approve|suspend|reset|delete)", path)
+                    if m:
+                        return self.send(*handle_admin_club(con, int(m.group(1)), m.group(2)))
+                    return self.send(404, layout("Not found", page_hero("Not found")))
                 m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/highlight(?:/(\d+)/(delete))?", path)
                 if m:
                     token = m.group(1)
@@ -1694,6 +2742,30 @@ class App(BaseHTTPRequestHandler):
                         ok = delete_highlight(con, int(m.group(2)), club["id"])
                         return self.send(*page_manage(con, token, notice='<p class="notice ok">Deleted.</p>' if ok else ""))
                     return self.send(*handle_highlight(con, token, form, files))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/poster", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*handle_event_poster(con, m.group(1) or club["id"], int(m.group(2)), form, files))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))/event/(\d+)/photos", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*handle_event_photos(con, m.group(1) or club["id"], int(m.group(2)), form, files))
+                m = re.fullmatch(r"/(?:club|manage/([A-Za-z0-9_-]+))(?:/event/(\d+))?/signup", path)
+                if m:
+                    club = None if m.group(1) else session_club(con)
+                    if not m.group(1) and not club:
+                        return self.redirect("/login")
+                    return self.send(*handle_signup(con, m.group(1) or club["id"], int(m.group(2)) if m.group(2) else None, form))
+                if path == "/club/memory":
+                    club = session_club(con)
+                    if not club:
+                        return self.redirect("/login")
+                    status, body, loc = handle_memory(con, club, form, files)
+                    return self.redirect(loc) if loc else self.send(status, body)
                 m = re.fullmatch(r"/club/(profile|event|password)", path)
                 if m:
                     club = session_club(con)
@@ -1706,8 +2778,6 @@ class App(BaseHTTPRequestHandler):
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)/password", path)
                 if m:
                     return self.send(*handle_password(con, m.group(1), form))
-                if path == "/admin/approve":
-                    return self.send(*handle_approve(con, form))
                 m = re.fullmatch(r"/manage/([A-Za-z0-9_-]+)/profile", path)
                 if m:
                     return self.send(*handle_profile(con, m.group(1), form, files))
@@ -1726,33 +2796,120 @@ class App(BaseHTTPRequestHandler):
                 return self.send(404, layout("Not found", page_hero("Not found")))
             finally:
                 con.close()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
         except Exception:
-            traceback.print_exc()
-            self.send(500, layout("Error", "<h1>Something broke</h1>"))
+            self.failed()
 
     def serve_static(self, path):
         name = path[len("/static/"):]
         target = (STATIC / name).resolve()
-        if not str(target).startswith(str(STATIC.resolve())) or not target.is_file():
+        if STATIC.resolve() not in target.parents or not target.is_file():
             return self.send(404, "not found", "text/plain")
         types = {".css": "text/css; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml",
                  ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".webm": "video/webm",
                  ".woff2": "font/woff2", ".json": "application/json"}
-        return self.send(200, target.read_bytes(), types.get(target.suffix.lower(), "application/octet-stream"),
-                         {"Cache-Control": "no-cache"})
+        # unchanged files are not sent again, so fonts and backgrounds do not flash on every page
+        st = target.stat()
+        tag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        fixed = target.suffix.lower() in (".woff2", ".webp", ".png", ".jpg")
+        head = {"ETag": tag, "Cache-Control": "public, max-age=86400" if fixed else "no-cache"}
+        ctype = types.get(target.suffix.lower(), "application/octet-stream")
+        if path.startswith("/static/vendor/"):
+            head["Cache-Control"] = "public, max-age=604800"
+        if self.headers.get("If-None-Match") == tag:
+            return self.send(304, "", ctype, head)
+        data = target.read_bytes()
+        if target.suffix.lower() in (".js", ".css", ".svg") and "gzip" in self.headers.get("Accept-Encoding", ""):
+            if _gz.get(name, ("",))[0] != tag:
+                _gz[name] = (tag, gzip.compress(data, 6))
+            data, head = _gz[name][1], {**head, "Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+        return self.send(200, data, ctype, head)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    _room = threading.BoundedSemaphore(200)               # at most this many visitors at the same moment
+
+    def process_request(self, request, client_address):
+        if not self._room.acquire(timeout=5):
+            return self.shutdown_request(request)
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._room.release()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
+
+# --------------------------------------------------------------------------
+# backups: one zip a day with the database and every picture
+# --------------------------------------------------------------------------
+def make_backup(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    out, tmp = folder / f"clubbb-{datetime.now():%Y-%m-%d-%H%M%S}.zip", folder / f".copy-{secrets.token_hex(4)}.db"
+    try:
+        src, dst = connect(), sqlite3.connect(tmp)
+        src.backup(dst)                                   # a clean copy, even while people use the site
+        dst.close(); src.close()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(tmp, "portal.db")
+            for f in sorted(UPLOADS.iterdir()):
+                if f.is_file():
+                    z.write(f, f"uploads/{f.name}", zipfile.ZIP_STORED)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return out
+
+
+def backup_loop() -> None:
+    folder = DATA / "backups"
+    while True:
+        try:
+            have = sorted(folder.glob("clubbb-*.zip"))
+            if not have or time.time() - have[-1].stat().st_mtime > 86000:
+                make_backup(folder)
+                for old in sorted(folder.glob("clubbb-*.zip"))[:-KEEP_BACKUPS]:
+                    old.unlink()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(1800)
 
 
 def main() -> int:
+    os.umask(0o077)                                       # the database, pictures and backups are only for this account
+    what = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if what == "admin-key":
+        print(admin_key())
+        return 0
     init_db()
+    if what == "backup":
+        print("Saved", make_backup(Path(sys.argv[2]) if len(sys.argv) > 2 else DATA / "backups"))
+        return 0
+    if what != "run":
+        print("Use: python3 app.py [run | admin-key | backup [folder]]")
+        return 2
     print(f"Clubbb on http://{HOST}:{PORT}")
-    print(f"Admin: http://{HOST}:{PORT}/admin?key={admin_key()}")
-    print(f"Campus code for students: {campus_code()}")
+    print(f"Admin page: {SITE_URL}/admin  (see the key with: python3 app.py admin-key)")
+    print(f"Email reminders: {'on, via ' + SMTP_HOST if EMAIL_ON else 'off (set SMTP_HOST to switch on)'}", flush=True)
     if EMAIL_ON:
         threading.Thread(target=reminder_loop, daemon=True).start()
-        print(f"Email reminders: on (via {SMTP_HOST})")
-    else:
-        print("Email reminders: off (set SMTP_HOST to switch on; calendar and on-site reminders still work)")
-    ThreadingHTTPServer((HOST, PORT), App).serve_forever()
+    if KEEP_BACKUPS > 0:
+        threading.Thread(target=backup_loop, daemon=True).start()
+    server = Server((HOST, PORT), App)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    server.server_close()
     return 0
 
 

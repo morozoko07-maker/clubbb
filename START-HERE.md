@@ -35,18 +35,19 @@ Your browser opens **http://localhost:8770**. If it doesn't, open that address y
 The window that stays open is the server: **leave it open** while you use the site and
 **close it (or press Ctrl + C)** to stop.
 
-The first start adds demo clubs and events. The window also shows:
-- an **Admin:** link, to approve clubs that register and change the campus code
-- the **Campus code**: students type it once to RSVP, apply or register a club. Share it on posters or in class groups.
+The first start adds demo clubs and events, and shows a **password** for trying the club side: menu → **Login**,
+email `hello@codecell.example.com`. It is shown only once.
 
-To try the club side: menu → **Club login**, email `hello@codecell.example.com`, password `clubbb-demo`.
+To approve clubs, open **http://localhost:8770/admin**. In a terminal in the `clubportal` folder,
+`python3 app.py admin-key` shows the key. The **campus code** is on that page: students type it once to
+save a seat, apply or register a club.
 
 ### Something went wrong?
 | Message | Fix |
 |---|---|
 | `'python' is not recognized` | Reinstall Python and tick "Add python.exe to PATH" |
 | `Address already in use` | The site is already running in another window; use that one or close it |
-| Page looks unstyled / plain fonts | You're offline; fonts load from Google Fonts |
+| Plain headings | Run `python3 get_fonts.py` in the `clubportal` folder |
 | Want to reset the demo data | Stop the site, delete `clubportal/portal.db`, start again |
 
 ---
@@ -93,4 +94,4 @@ To try the club side: menu → **Club login**, email `hello@codecell.example.com
 - **Licence**: on GitHub, **Add file → Create new file**, name it `LICENSE`, then pick a template.
   Choose one yourself; the Credits section of the README explains the Type Garden part.
 - **Going live**: GitHub stores the code, but it can't run the site (GitHub Pages only serves
-  static pages). To put it online, see **Hosting** in `README.md`.
+  static pages). To put it online, see `docs/DEPLOY.md`.
