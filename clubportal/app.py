@@ -1602,6 +1602,15 @@ def rec_block(con, c, n: int) -> str:
 </article>"""
 
 
+def own_club(con) -> str:
+    """For someone who is logged in: the way to their own dashboard."""
+    me = session_club(con)
+    if not me:
+        return ""
+    return (f'<div class="own-club"><p><span>You run</span><b>{esc(me["name"])}</b></p><a class="btn btn-ghost" href="/club">Open dashboard</a>'
+            '<form method="post" action="/logout"><button class="btn btn-ghost" type="submit">Log out</button></form></div>')
+
+
 def page_registrations(con, query):
     clubs = approved_clubs(con)
     cat = (query.get("cat") or [""])[0]
@@ -1620,6 +1629,7 @@ def page_registrations(con, query):
 <section class="rec-intro" data-reveal data-branch data-label="Open">
   <p class="rec-count"><strong>{len(open_)}</strong> club{'s' if len(open_) != 1 else ''} taking new members{' in ' + esc(cat) if cat else ''}.</p>
   <p class="muted">What each one is looking for, what you get, and what they have done before. Apply on the club page; the club reads every application.</p>
+  {own_club(con)}
   <nav class="chips" aria-label="Filter by category">{chips}</nav>
 </section>
 <div class="rec-list">{blocks or '<p class="after mono">No club is taking members right now. Check back soon.</p>'}</div>
@@ -3091,8 +3101,6 @@ class App(BaseHTTPRequestHandler):
                 if path == "/contact":
                     return self.send(*page_contact(con))
                 if path == "/login":
-                    if session_club(con):
-                        return self.redirect("/club")
                     return self.send(*page_login(con))
                 if path in ("/club", "/club/people"):
                     club = session_club(con)

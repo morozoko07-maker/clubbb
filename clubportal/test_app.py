@@ -123,6 +123,16 @@ class LoginAndRegister(unittest.TestCase):
         self.assertIn('action="/register"', reg)
 
 
+class OwnClub(unittest.TestCase):
+    def test_dashboard_link(self):
+        b = club("Mine Club")
+        self.assertIn('action="/login"', b.go("/login").text)          # the login page is only ever the login
+        self.assertNotIn("Mine Club", b.go("/login").text)
+        self.assertIn('class="own-club"', b.go("/registrations").text)
+        self.assertIn("Mine Club", b.go("/registrations").text)
+        self.assertNotIn('class="own-club"', Browser().go("/registrations").text)
+
+
 class Calendar(unittest.TestCase):
     def test_months(self):
         for month, days in (("2027-01", 31), ("2028-02", 29), ("2026-12", 31)):
